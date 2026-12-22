@@ -1296,6 +1296,37 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
       expect(outcome.reason.length).to be <= 1024
     end
 
+    it 'renders JSON modes and names only unnamed schema envelopes on both callable paths' do
+      canonical = Legion::Extensions::Llm::Canonical
+      messages = [canonical::Message.build(role: :user, content: 'Choose a color.')]
+      schema = { type: 'object', properties: { color: { type: 'string' } }, required: ['color'], additionalProperties: false }
+      unnamed = { type: 'json_schema', json_schema: { schema: schema }.freeze }
+      named = { type: 'json_schema', json_schema: { name: 'choice', strict: true, schema: schema } }
+      object = { type: 'json_object' }
+      captured = []
+      allow_any_instance_of(Legion::Extensions::Llm::Connection)
+        .to receive(:post) do |_connection, path, payload, &block|
+          captured << [path, payload[:model], payload[:stream], payload[:response_format]]
+          request = Struct.new(:options, :headers).new(Faraday::RequestOptions.new, {})
+          block&.call(request)
+          on_data = request.options.on_data
+          stream_sse_lines.each { |line| on_data.call(line, 0, nil) } if on_data
+          canned_completion_response(payload)
+        end
+
+      model = 'meta-llama/Llama-3.1-8B-Instruct'
+      [object, named, unnamed].each do |format|
+        params = canonical::Params.build(response_format: format)
+        callable.chat(messages, model: model, params: params)
+        callable.stream_chat(messages, model: model, params: params) { |_chunk| nil }
+      end
+
+      expected = [object, named, { type: 'json_schema', json_schema: { name: 'response', schema: schema } }]
+      expect(captured).to eq(expected.product([false, true]).map do |format, stream|
+        ['/v1/chat/completions', model, stream, format]
+      end)
+    end
+
     it 'preserves rehydrated mixed media and image detail on sync and streaming wire requests' do
       canonical = Legion::Extensions::Llm::Canonical
       original = canonical::Message.build(

@@ -143,6 +143,52 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
       end
     end
 
+    describe 'structured output evidence' do
+      let(:native) { model_data.merge(object: 'model', owned_by: 'vllm') }
+
+      it 'leaves unverified models unknown even with an operator opt-in' do
+        [model_data, native.except(:object), native.merge(owned_by: 'other'), native.merge(type: 'pooling')].each do |card|
+          evidence = cap(build_for({ enable_structured_output: true }, card), :structured_output)
+          expect(evidence).to be_unknown
+          expect(evidence.source).to eq(:absent)
+        end
+      end
+
+      it 'excludes embedding models and explicit catalog negatives even with an operator opt-in' do
+        cards = [
+          native.merge(type: 'embedding'), native.merge(capabilities: ['embedding']),
+          native.merge(structured_output: false), native.merge(capabilities: { structured_output: false })
+        ]
+        cards.each do |card|
+          expect(cap(build_for({ enable_structured_output: true }, card), :structured_output)).to be_unsupported
+        end
+      end
+
+      it 'honors the most specific operator opt-out without treating settings as positive evidence' do
+        settings_tree[:enable_structured_output] = false
+        expect(cap(build_for({}, native), :structured_output).source).to eq(:provider_override)
+        expect(cap(build_for({ usage: { inference: false } }, native), :structured_output)).to be_unknown
+
+        cfg = { enable_structured_output: false, capabilities: [:tools], structured_output_flag: true }
+        expect(cap(build_for(cfg, native), :structured_output).source).to eq(:instance_override)
+        cfg[:models] = { native[:id].to_sym => { enable_structured_output: true } }
+        evidence = cap(build_for(cfg, native), :structured_output)
+        expect(evidence).to be_supported
+        expect(evidence.source).to eq(:provider_implementation)
+
+        cfg[:models][native[:id].to_sym][:enable_structured_output] = false
+        expect(cap(build_for(cfg, native), :structured_output).source).to eq(:model_override)
+      end
+
+      it 'uses the same provider-model priority as the router' do
+        settings_tree[:models] = { native[:id] => { 'enable_structured_output' => false } }
+        cfg = { enable_structured_output: true, capabilities: { structured_output: true } }
+        evidence = cap(build_for(cfg, native), :structured_output)
+        expect(evidence).to be_unknown
+        expect(evidence.source).to eq(:model_override)
+      end
+    end
+
     describe 'thinking capability evidence' do
       it 'stays :unknown with default_false source (thinking is a per-model chat-template fact)' do
         evidence = cap(build({ tier: :direct }), :thinking)
@@ -227,6 +273,33 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
           expect(draft.operation_evidence[op].source).to eq(:provider_implementation)
         end
       end
+    end
+  end
+
+  describe 'structured output publication' do
+    let(:raw_instances) { { primary: { vllm_api_base: 'http://example.test', tier: :local } } }
+
+    it 'publishes native card evidence through /v1/models and replaces it when the catalog changes' do
+      card = { id: 'sample', object: 'model', owned_by: 'vllm', max_model_len: 8192, permission: [{ allow_sampling: true }] }
+      response = Struct.new(:status, :body).new(200, Legion::JSON.dump({ object: 'list', data: [card] }))
+      connection = instance_double(Faraday::Connection)
+      allow(connection).to receive(:get).with('/v1/models').and_return(response)
+      allow(runner).to receive(:build_connection).and_return(connection)
+      allow(runner).to receive(:fetch_raw_models).and_call_original
+
+      runner.refresh
+      previous = registry.snapshot.lanes_for(instance_key: key(:primary)).fetch(0)
+      expect(previous.operation).to eq(:chat)
+      expect(previous.capability_evidence.fetch(:structured_output)).to be_supported
+      expect(previous.capability_evidence.fetch(:structured_output).source).to eq(:provider_implementation)
+
+      response.body = Legion::JSON.dump({ object: 'list', data: [card.merge(structured_output: false)] })
+      runner.refresh
+      current = registry.snapshot.lanes_for(instance_key: key(:primary)).fetch(0)
+      expect(current.lane_id).to eq(previous.lane_id)
+      expect(current.capability_evidence.fetch(:structured_output)).to be_unsupported
+      expect(current.capability_evidence.fetch(:structured_output).source).to eq(:provider_catalog)
+      expect(previous.capability_evidence.fetch(:structured_output)).to be_supported
     end
   end
 

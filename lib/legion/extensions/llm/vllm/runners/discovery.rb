@@ -50,8 +50,10 @@ module Legion
                 model: model_id,
                 tier: instance_cfg[:tier] || :direct,
                 operation_evidence: build_operation_evidence(embed_supported: embed_supported),
-                capability_evidence: build_capability_evidence(instance_cfg: instance_cfg, model_id: model_id,
-                                                               embed_supported: embed_supported),
+                capability_evidence: build_capability_evidence(
+                  instance_cfg: instance_cfg, model_id: model_id,
+                  model_data: model_data, embed_supported: embed_supported
+                ),
                 context_evidence: build_value_evidence(model_data[:max_model_len]),
                 max_output_evidence: build_value_evidence(max_output),
                 embedding_dimensions_evidence: build_embedding_dims_evidence(model_data, embed_supported),
@@ -106,7 +108,7 @@ module Legion
               end
             end
 
-            def build_capability_evidence(instance_cfg:, model_id:, embed_supported:)
+            def build_capability_evidence(instance_cfg:, model_id:, model_data:, embed_supported:)
               now = Time.now.freeze
               cap = lambda do |capability:, status:, source:|
                 Legion::Extensions::Llm::Inventory::CapabilityEvidence.new(
@@ -117,6 +119,10 @@ module Legion
                 completion: cap.call(capability: :completion, status: :supported, source: :provider_implementation),
                 streaming: cap.call(capability: :streaming, status: :supported, source: :provider_implementation),
                 tools: build_tools_capability(instance_cfg: instance_cfg, model_id: model_id, cap: cap),
+                structured_output: structured_output_evidence(
+                  instance_cfg: instance_cfg, model_id: model_id, model_data: model_data,
+                  embed_supported: embed_supported, cap: cap
+                ),
                 thinking: cap.call(capability: :thinking, status: :unknown, source: :default_false)
               }
               result[:vision] = cap.call(
@@ -128,6 +134,47 @@ module Legion
                   cap.call(capability: :embedding, status: :supported, source: :provider_implementation)
               end
               result
+            end
+
+            # The vLLM chat engine implements JSON mode and JSON Schema by default.
+            # A generic OpenAI-compatible catalog alone does not establish that fact.
+            def structured_output_evidence(instance_cfg:, model_id:, model_data:, embed_supported:, cap:)
+              if embed_supported
+                return cap.call(capability: :structured_output, status: :unsupported, source: :provider_implementation)
+              end
+
+              capabilities = model_data[:capabilities]
+              if model_data[:structured_output] == false ||
+                 (capabilities.is_a?(Hash) && capabilities[:structured_output] == false)
+                return cap.call(capability: :structured_output, status: :unsupported, source: :provider_catalog)
+              end
+
+              native = model_data[:object] == 'model' && model_data[:owned_by] == 'vllm'
+              unless native && (!model_data[:type] || model_data[:type].to_s == 'chat')
+                return cap.call(capability: :structured_output, status: :unknown, source: :absent)
+              end
+
+              disabled = structured_output_opt_out(instance_cfg: instance_cfg, model_id: model_id)
+              return cap.call(capability: :structured_output, status: :unknown, source: disabled) if disabled
+
+              cap.call(capability: :structured_output, status: :supported, source: :provider_implementation)
+            end
+
+            # Keep operator opt-outs visible to the router's unknown-only cascade.
+            # Enabling a setting never supplies positive provider evidence.
+            def structured_output_opt_out(instance_cfg:, model_id:)
+              return :instance_override if instance_cfg.dig(:usage, :inference) == false
+
+              cascade = Legion::Extensions::Llm::SettingsCascade
+              key = :enable_structured_output
+              enabled = cascade.resolve_value(provider_conf: settings, instance_cfg:, model: model_id, key:)
+              return unless enabled == false
+
+              model_cfg = cascade.merge_model_scopes(provider_conf: settings, instance_cfg:, model: model_id)
+              return :model_override if cascade.lookup(model_cfg, key) == false
+              return :instance_override if cascade.lookup(instance_cfg, key) == false
+
+              :provider_override
             end
 
             # Tool calling is a vLLM engine capability for every chat model, and this

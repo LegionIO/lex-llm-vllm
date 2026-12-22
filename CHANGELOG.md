@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.10] - 2026-12-22
+
+### Fixed
+- Publish structured output support for vLLM chat models through discovery. Preserve operator opt-outs and explicit catalog exclusions, and leave generic endpoints unverified.
+- Supply the required vLLM schema name `response` for unnamed JSON Schema envelopes while preserving caller-provided names and schema documents.
+
 ## [0.4.9] - 2026-10-31
 
 ### Fixed
