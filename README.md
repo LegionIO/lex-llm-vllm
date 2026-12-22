@@ -114,7 +114,14 @@ The per-instance provider class. Inherits from `Legion::Extensions::Llm::Provide
 
 ### `Provider::Capabilities` (Module)
 
-Predicate methods for model capability detection. All return `true` for vLLM by default:
+`Provider::Capabilities` distinguishes chat models from embedding models.
+`Runners::Discovery` publishes [structured output](https://docs.vllm.ai/en/latest/features/structured_outputs/)
+support for chat cards that identify themselves as vLLM models in `/v1/models`
+(`object: model`, `owned_by: vllm`). Generic cards remain unverified. Embedding
+models and explicit catalog exclusions are ineligible. To opt out, set
+`enable_structured_output: false` at the provider, instance or model level.
+The most specific setting wins. For JSON Schema requests, the translator
+preserves the supplied name and uses `response` when the envelope omits it.
 
 - `chat?(model)`, `streaming?(model)`, `vision?(model)`, `functions?(model)`, `embeddings?(model)`
 - `critical_capabilities_for(model)` — returns array of active capability names
