@@ -163,9 +163,13 @@ module Legion
             # Keep operator opt-outs visible to the router's unknown-only cascade.
             # Enabling a setting never supplies positive provider evidence.
             def structured_output_opt_out(instance_cfg:, model_id:)
-              return :instance_override if instance_cfg.dig(:usage, :inference) == false
-
               cascade = Legion::Extensions::Llm::SettingsCascade
+              usage = cascade.lookup(instance_cfg, :usage)
+              return :instance_override unless usage.nil? || usage.is_a?(Hash)
+
+              inference = cascade.lookup(usage, :inference)
+              return :instance_override unless inference.nil? || inference == true
+
               key = :enable_structured_output
               enabled = cascade.resolve_value(provider_conf: settings, instance_cfg:, model: model_id, key:)
               return unless enabled == false

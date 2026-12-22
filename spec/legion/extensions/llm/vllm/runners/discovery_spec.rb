@@ -279,6 +279,24 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
   describe 'structured output publication' do
     let(:raw_instances) { { primary: { vllm_api_base: 'http://example.test', tier: :local } } }
 
+    it 'withdraws and restores evidence when nested inference settings change on refresh' do
+      card = { id: 'sample', object: 'model', owned_by: 'vllm', max_model_len: 8192 }
+      allow(runner).to receive(:fetch_raw_models).and_return([card])
+      evidence = lambda do |usage|
+        raw_instances[:primary][:usage] = usage
+        runner.refresh
+        registry.snapshot.lanes_for(instance_key: key(:primary)).fetch(0).capability_evidence.fetch(:structured_output)
+      end
+
+      expect(evidence.call({})).to be_supported
+      [{ 'inference' => false }, { inference: false }, false, [], { inference: {} }].each do |usage|
+        disabled = evidence.call(usage)
+        expect(disabled).to be_unknown
+        expect(disabled.source).to eq(:instance_override)
+        expect(evidence.call({ 'inference' => true })).to be_supported
+      end
+    end
+
     it 'publishes native card evidence through /v1/models and replaces it when the catalog changes' do
       card = { id: 'sample', object: 'model', owned_by: 'vllm', max_model_len: 8192, permission: [{ allow_sampling: true }] }
       response = Struct.new(:status, :body).new(200, Legion::JSON.dump({ object: 'list', data: [card] }))
