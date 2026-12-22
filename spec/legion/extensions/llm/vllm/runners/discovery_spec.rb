@@ -146,11 +146,37 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
     describe 'structured output evidence' do
       let(:native) { model_data.merge(object: 'model', owned_by: 'vllm') }
 
+      it 'retains the original capability builder keywords for direct callers' do
+        evidence = runner.send(:build_capability_evidence, instance_cfg: {}, model_id: native[:id], embed_supported: false)
+
+        expect(evidence.fetch(:completion)).to be_supported
+        expect(evidence).not_to have_key(:structured_output)
+      end
+
+      it 'accepts a strict three-keyword override and leaves its frozen evidence intact' do
+        override = runner.dup
+        allow(override).to receive(:settings).and_return(settings_tree)
+        supplied = {}.freeze
+        override.define_singleton_method(:build_capability_evidence) do |instance_cfg:, model_id:, embed_supported:|
+          raise 'unexpected arguments' unless instance_cfg.empty? && model_id == 'gemma-4-31b-it' && !embed_supported
+
+          supplied
+        end
+
+        args = { instance_cfg: {}, instance_key: instance_key, model_id: native[:id], model_data: native }
+        expect(override.build_offering_draft(**args).capability_evidence.fetch(:structured_output)).to be_supported
+        expect(supplied).to be_empty
+
+        denied = Legion::Extensions::Llm::Inventory::CapabilityEvidence.new(
+          capability: :structured_output, status: :unsupported, source: :provider_catalog
+        )
+        supplied = { structured_output: denied }.freeze
+        expect(override.build_offering_draft(**args).capability_evidence.fetch(:structured_output)).to equal(denied)
+      end
+
       it 'leaves unverified models unknown even with an operator opt-in' do
         [model_data, native.except(:object), native.merge(owned_by: 'other'), native.merge(type: 'pooling')].each do |card|
-          evidence = cap(build_for({ enable_structured_output: true }, card), :structured_output)
-          expect(evidence).to be_unknown
-          expect(evidence.source).to eq(:absent)
+          expect(build_for({ enable_structured_output: true }, card).capability_evidence).not_to have_key(:structured_output)
         end
       end
 
@@ -166,26 +192,24 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
 
       it 'honors the most specific operator opt-out without treating settings as positive evidence' do
         settings_tree[:enable_structured_output] = false
-        expect(cap(build_for({}, native), :structured_output).source).to eq(:provider_override)
-        expect(cap(build_for({ usage: { inference: false } }, native), :structured_output)).to be_unknown
+        expect(cap(build_for({}, native), :structured_output)).to be_nil
+        expect(cap(build_for({ usage: { inference: false } }, native), :structured_output)).to be_nil
 
         cfg = { enable_structured_output: false, capabilities: [:tools], structured_output_flag: true }
-        expect(cap(build_for(cfg, native), :structured_output).source).to eq(:instance_override)
+        expect(cap(build_for(cfg, native), :structured_output)).to be_nil
         cfg[:models] = { native[:id].to_sym => { enable_structured_output: true } }
         evidence = cap(build_for(cfg, native), :structured_output)
         expect(evidence).to be_supported
         expect(evidence.source).to eq(:provider_implementation)
 
         cfg[:models][native[:id].to_sym][:enable_structured_output] = false
-        expect(cap(build_for(cfg, native), :structured_output).source).to eq(:model_override)
+        expect(cap(build_for(cfg, native), :structured_output)).to be_nil
       end
 
       it 'uses the same provider-model priority as the router' do
         settings_tree[:models] = { native[:id] => { 'enable_structured_output' => false } }
         cfg = { enable_structured_output: true, capabilities: { structured_output: true } }
-        evidence = cap(build_for(cfg, native), :structured_output)
-        expect(evidence).to be_unknown
-        expect(evidence.source).to eq(:model_override)
+        expect(cap(build_for(cfg, native), :structured_output)).to be_nil
       end
     end
 
@@ -285,14 +309,12 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
       evidence = lambda do |usage|
         raw_instances[:primary][:usage] = usage
         runner.refresh
-        registry.snapshot.lanes_for(instance_key: key(:primary)).fetch(0).capability_evidence.fetch(:structured_output)
+        registry.snapshot.lanes_for(instance_key: key(:primary)).fetch(0).capability_evidence[:structured_output]
       end
 
       expect(evidence.call({})).to be_supported
       [{ 'inference' => false }, { inference: false }, false, [], { inference: {} }].each do |usage|
-        disabled = evidence.call(usage)
-        expect(disabled).to be_unknown
-        expect(disabled.source).to eq(:instance_override)
+        expect(evidence.call(usage)).to be_nil
         expect(evidence.call({ 'inference' => true })).to be_supported
       end
     end

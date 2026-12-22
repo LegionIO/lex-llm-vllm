@@ -4,7 +4,7 @@
 
 ### Fixed
 - Publish structured output support for vLLM chat models through discovery. Preserve operator opt-outs and explicit catalog exclusions, and leave generic endpoints unverified.
-- Honor both string and symbol keys in nested inference settings on refresh. Withhold structured output support when the usage settings are malformed.
+- Preserve the three-keyword capability builder for callers and overrides. Leave missing evidence to the shared router, including when nested inference settings disable use or are malformed.
 - Supply the required vLLM schema name `response` for unnamed JSON Schema envelopes while preserving caller-provided names and schema documents.
 
 ## [0.4.9] - 2026-10-31
