@@ -166,8 +166,13 @@ module Legion
             wire
           end
 
-          def parse_completion_response(response)
-            translator.parse_response(response.body)
+          # The shared response hook receives only the reply. Keep the actual
+          # offer on this call's stack, never on a shared provider or translator.
+          def sync_response(connection, payload, additional_headers = {})
+            response = connection.post(completion_url, payload) do |request|
+              request.headers = additional_headers.merge(request.headers) unless additional_headers.empty?
+            end
+            translator.parse_completion(wire: response.body, request: payload)
           end
 
           def build_chunk(data)

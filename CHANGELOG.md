@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.11] - 2026-12-24
+
+### Fixed
+- Keep JSON response data intact in synchronous replies. Recover calls from ordinary text only for tools the request offered and allowed. Preserve explicit tool calls, their arguments and client handoffs.
+
 ## [0.4.10] - 2026-12-22
 
 ### Fixed
