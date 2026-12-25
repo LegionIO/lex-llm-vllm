@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/llm'
+require 'legion/extensions/llm/utils'
 require 'legion/extensions/llm/vllm/translator'
 require 'legion/extensions/llm/vllm/provider'
 require 'legion/extensions/llm/vllm/helpers/callable'
@@ -75,6 +76,9 @@ module Legion
 
         def self.normalize_instance_config(config)
           normalized = config.to_h.transform_keys(&:to_sym)
+          # Capture model settings before catalog I/O so the binding and any in-flight leases see the same values.
+          models = normalized[:models]
+          normalized[:models] = Legion::Extensions::Llm::Utils.deep_dup(models) if models.is_a?(Hash)
           resolve_api_base_aliases(normalized)
           resolve_credentials(normalized)
           normalized[:tier] ||= infer_tier_from_endpoint(normalized[:vllm_api_base])

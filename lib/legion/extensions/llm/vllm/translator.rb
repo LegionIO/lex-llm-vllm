@@ -3,6 +3,7 @@
 require 'legion/extensions/llm/canonical'
 require 'legion/extensions/llm/responses/thinking_extractor'
 require 'legion/extensions/llm/responses/tool_arguments'
+require 'legion/extensions/llm/settings_cascade'
 require 'legion/extensions/llm/stop_reason_mapping'
 require 'legion/json'
 require 'legion/logging'
@@ -260,7 +261,12 @@ module Legion
           end
 
           def extract_json_schema(val_hash)
-            val_hash[:schema] || val_hash['schema'] || val_hash[:json_schema] || val_hash['json_schema']
+            definition = val_hash[:schema] || val_hash[:json_schema]
+            return definition unless definition.is_a?(Hash) && (definition.key?(:schema) || definition.key?('schema'))
+            return definition if definition.key?(:name) || definition.key?('name')
+
+            # vLLM requires an envelope name even when the caller supplied only a document.
+            definition.merge(name: 'response')
           end
         end
 
@@ -270,10 +276,8 @@ module Legion
         # The canonical request is the SOLE authority on thinking intent
         # (R4). A nil thinking config renders a silent wire; enabled: false
         # renders enable_thinking:false (forcing a default-ON model off);
-        # enabled: true renders enable_thinking:true plus the resolved budget
-        # as the dialect's documented thinking_budget. The budget axis consults
-        # Thinking::Config#resolved_budget (the cross-axis derivation the
-        # canonical config exists for) — there is no params dual-home.
+        # Use the sampling field only for verified instance and model pairs.
+        # Neither the sampling field nor the template hint can turn thinking on.
         module TranslatorThinkingHelpers
           private
 
@@ -288,12 +292,21 @@ module Legion
 
             kwargs = { enable_thinking: true }
             budget = thinking.resolved_budget
-            kwargs[:thinking_budget] = budget if budget&.positive?
+            if budget&.positive?
+              # Callers may pass nil, an optional object, a bare Hash or a
+              # provider configuration. Only read a hash when the caller offers one.
+              instance = config.to_h if config.respond_to?(:to_h)
+              if Legion::Extensions::Llm::Vllm::Translator.sampler_budget?(instance:, model: payload.fetch(:model))
+                payload[:thinking_token_budget] = budget
+              else
+                kwargs[:thinking_budget] = budget
+              end
+            end
 
             payload[:chat_template_kwargs] = kwargs
             log.debug do
               'vLLM translator thinking via chat_template_kwargs ' \
-                "enable_thinking=true budget=#{kwargs[:thinking_budget].inspect}"
+                "enable_thinking=true budget=#{budget.inspect} sampler_budget=#{payload.key?(:thinking_token_budget)}"
             end
           end
         end
@@ -312,27 +325,39 @@ module Legion
         module TranslatorToolCallParseHelpers
           private
 
-          def synthesize_tool_calls_from_content(content, _message)
+          def offered_text_tools(request:)
+            choice = request[:tool_choice]
+            format = request[:response_format]
+            format = format[:type] || format['type'] if format.is_a?(Hash)
+            return [] if choice == 'none' || %w[json_object json_schema].include?(format.to_s)
+
+            names = Array(request[:tools]).map { |tool| tool.fetch(:function).fetch(:name) }
+            choice.is_a?(Hash) ? names & [choice.dig(:function, :name)] : names
+          end
+
+          def synthesize_tool_calls_from_content(content, offered:)
+            return [] if offered && offered.empty?
             return [] unless content.is_a?(String) && !content.empty?
 
-            tool_call = try_parse_tool_call_from_text(content)
-            return [tool_call] if tool_call
+            # Search prose only when the whole answer was not JSON. Never
+            # reinterpret a nested field after rejecting the outer object.
+            calls = try_parse_tool_calls_from_text(content, offered: offered)
+            return calls if calls
 
             json_match = content.match(/\{[^{}]*(?:tool|function|name|arguments)[^{}]*\}/m)
             return [] unless json_match
 
-            found = try_parse_tool_call_from_text(json_match[0])
-            found ? [found] : []
+            try_parse_tool_calls_from_text(json_match[0], offered: offered) || []
           end
 
-          def try_parse_tool_call_from_text(text)
+          def try_parse_tool_calls_from_text(text, offered:)
             parsed = Legion::JSON.load(text)
-            return nil unless parsed.is_a?(Hash)
+            return [] unless parsed.is_a?(Hash)
 
             name = parsed[:name] || parsed[:function_name]
-            return nil if name.nil? || name.to_s.empty?
+            return [] if name.nil? || name.to_s.empty? || (offered && !offered.include?(name))
 
-            Canonical::ToolCall.build(name: name.to_s, arguments: resolve_tool_args(parsed))
+            [Legion::Extensions::Llm::Canonical::ToolCall.build(name: name.to_s, arguments: resolve_tool_args(parsed))]
           rescue Legion::JSON::ParseError
             nil
           end
@@ -375,13 +400,12 @@ module Legion
             Canonical::Thinking.build(content: extraction.thinking, signature: extraction.signature)
           end
 
-          def resolve_tool_calls(extraction, message)
+          def resolve_tool_calls(extraction, message, request:)
             tool_calls = parse_tool_calls(message['tool_calls'])
-            if tool_calls.empty?
-              synthesized = synthesize_tool_calls_from_content(extraction.content, message)
-              tool_calls.concat(synthesized)
-            end
-            tool_calls
+            return tool_calls unless tool_calls.empty?
+
+            offered = offered_text_tools(request: request) if request
+            synthesize_tool_calls_from_content(extraction.content, offered: offered)
           end
 
           # Sync tool calls: the ONE strict arguments parser (10 U2). Invalid
@@ -448,21 +472,17 @@ module Legion
               raw.dig('output_tokens_details', 'reasoning_tokens')
           end
 
-          def build_canonical_response(wire)
+          def build_canonical_response(wire, request:)
             choice = Array(wire['choices']).first || {}
             message = choice['message'] || {}
             thinking_meta = extract_thinking_metadata(message)
             extraction = Responses::ThinkingExtractor.extract(
               message['content'] || '', metadata: thinking_meta
             )
-            assemble_canonical_response(wire, message, choice, extraction, thinking_meta)
-          end
-
-          def assemble_canonical_response(wire, message, choice, extraction, thinking_meta)
             Canonical::Response.build(
               text: (extraction.content || '').to_s,
               thinking: build_canonical_thinking(extraction),
-              tool_calls: resolve_tool_calls(extraction, message),
+              tool_calls: resolve_tool_calls(extraction, message, request: request),
               usage: canonical_usage(wire['usage']),
               stop_reason: map_stop_reason(choice['finish_reason']),
               model: wire['model'],
@@ -746,6 +766,13 @@ module Legion
           include TranslatorChunkHelpers
           include TranslatorRenderHelpers
 
+          def self.sampler_budget?(instance:, model:, **)
+            cascade = Legion::Extensions::Llm::SettingsCascade
+            selected = cascade.model_scope(instance, model)
+            dialect = cascade.lookup(selected, :provider_capabilities)
+            cascade.lookup(dialect, :thinking_token_budget) == true
+          end
+
           def initialize(config: nil)
             @config = config
           end
@@ -765,6 +792,11 @@ module Legion
           # response the ledger would record as a success. The
           # canonical_error_response fail-open is deleted.
           def parse_response(wire)
+            # The standalone translator contract has no request to consult.
+            parse_completion(wire: wire, request: nil)
+          end
+
+          def parse_completion(wire:, request:, **)
             unless wire.is_a?(Hash)
               raise ArgumentError,
                     "vllm.parse_response: expected a Hash completion body, got #{wire.class}"
@@ -773,7 +805,7 @@ module Legion
             raise ArgumentError, 'vllm.parse_response: completion body carries no choices' \
               unless wire['choices'].is_a?(Array)
 
-            build_canonical_response(wire)
+            build_canonical_response(wire, request: request)
           rescue StandardError => e
             handle_exception(e, level: :error, handled: false, operation: 'vllm.translator.parse_response')
             raise

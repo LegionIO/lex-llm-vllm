@@ -143,6 +143,76 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
       end
     end
 
+    describe 'structured output evidence' do
+      let(:native) { model_data.merge(object: 'model', owned_by: 'vllm') }
+
+      it 'retains the original capability builder keywords for direct callers' do
+        evidence = runner.send(:build_capability_evidence, instance_cfg: {}, model_id: native[:id], embed_supported: false)
+
+        expect(evidence.fetch(:completion)).to be_supported
+        expect(evidence).not_to have_key(:structured_output)
+      end
+
+      it 'accepts a strict three-keyword override and leaves its frozen evidence intact' do
+        override = runner.dup
+        allow(override).to receive(:settings).and_return(settings_tree)
+        supplied = {}.freeze
+        override.define_singleton_method(:build_capability_evidence) do |instance_cfg:, model_id:, embed_supported:|
+          raise 'unexpected arguments' unless instance_cfg.empty? && model_id == 'gemma-4-31b-it' && !embed_supported
+
+          supplied
+        end
+
+        args = { instance_cfg: {}, instance_key: instance_key, model_id: native[:id], model_data: native }
+        expect(override.build_offering_draft(**args).capability_evidence.fetch(:structured_output)).to be_supported
+        expect(supplied).to be_empty
+
+        denied = Legion::Extensions::Llm::Inventory::CapabilityEvidence.new(
+          capability: :structured_output, status: :unsupported, source: :provider_catalog
+        )
+        supplied = { structured_output: denied }.freeze
+        expect(override.build_offering_draft(**args).capability_evidence.fetch(:structured_output)).to equal(denied)
+      end
+
+      it 'leaves unverified models unknown even with an operator opt-in' do
+        [model_data, native.except(:object), native.merge(owned_by: 'other'), native.merge(type: 'pooling')].each do |card|
+          expect(build_for({ enable_structured_output: true }, card).capability_evidence).not_to have_key(:structured_output)
+        end
+      end
+
+      it 'excludes embedding models and explicit catalog negatives even with an operator opt-in' do
+        cards = [
+          native.merge(type: 'embedding'), native.merge(capabilities: ['embedding']),
+          native.merge(structured_output: false), native.merge(capabilities: { structured_output: false })
+        ]
+        cards.each do |card|
+          expect(cap(build_for({ enable_structured_output: true }, card), :structured_output)).to be_unsupported
+        end
+      end
+
+      it 'honors the most specific operator opt-out without treating settings as positive evidence' do
+        settings_tree[:enable_structured_output] = false
+        expect(cap(build_for({}, native), :structured_output)).to be_nil
+        expect(cap(build_for({ usage: { inference: false } }, native), :structured_output)).to be_nil
+
+        cfg = { enable_structured_output: false, capabilities: [:tools], structured_output_flag: true }
+        expect(cap(build_for(cfg, native), :structured_output)).to be_nil
+        cfg[:models] = { native[:id].to_sym => { enable_structured_output: true } }
+        evidence = cap(build_for(cfg, native), :structured_output)
+        expect(evidence).to be_supported
+        expect(evidence.source).to eq(:provider_implementation)
+
+        cfg[:models][native[:id].to_sym][:enable_structured_output] = false
+        expect(cap(build_for(cfg, native), :structured_output)).to be_nil
+      end
+
+      it 'uses the same provider-model priority as the router' do
+        settings_tree[:models] = { native[:id] => { 'enable_structured_output' => false } }
+        cfg = { enable_structured_output: true, capabilities: { structured_output: true } }
+        expect(cap(build_for(cfg, native), :structured_output)).to be_nil
+      end
+    end
+
     describe 'thinking capability evidence' do
       it 'stays :unknown with default_false source (thinking is a per-model chat-template fact)' do
         evidence = cap(build({ tier: :direct }), :thinking)
@@ -227,6 +297,177 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
           expect(draft.operation_evidence[op].source).to eq(:provider_implementation)
         end
       end
+    end
+  end
+
+  describe 'structured output publication' do
+    let(:raw_instances) { { primary: { vllm_api_base: 'http://example.test', tier: :local } } }
+
+    it 'withdraws and restores evidence when nested inference settings change on refresh' do
+      card = { id: 'sample', object: 'model', owned_by: 'vllm', max_model_len: 8192 }
+      allow(runner).to receive(:fetch_raw_models).and_return([card])
+      evidence = lambda do |usage|
+        raw_instances[:primary][:usage] = usage
+        runner.refresh
+        registry.snapshot.lanes_for(instance_key: key(:primary)).fetch(0).capability_evidence[:structured_output]
+      end
+
+      expect(evidence.call({})).to be_supported
+      [{ 'inference' => false }, { inference: false }, false, [], { inference: {} }].each do |usage|
+        expect(evidence.call(usage)).to be_nil
+        expect(evidence.call({ 'inference' => true })).to be_supported
+      end
+    end
+
+    it 'publishes native card evidence through /v1/models and replaces it when the catalog changes' do
+      card = { id: 'sample', object: 'model', owned_by: 'vllm', max_model_len: 8192, permission: [{ allow_sampling: true }] }
+      response = Struct.new(:status, :body).new(200, Legion::JSON.dump({ object: 'list', data: [card] }))
+      connection = instance_double(Faraday::Connection)
+      allow(connection).to receive(:get).with('/v1/models').and_return(response)
+      allow(runner).to receive(:build_connection).and_return(connection)
+      allow(runner).to receive(:fetch_raw_models).and_call_original
+
+      runner.refresh
+      previous = registry.snapshot.lanes_for(instance_key: key(:primary)).fetch(0)
+      expect(previous.operation).to eq(:chat)
+      expect(previous.capability_evidence.fetch(:structured_output)).to be_supported
+      expect(previous.capability_evidence.fetch(:structured_output).source).to eq(:provider_implementation)
+
+      response.body = Legion::JSON.dump({ object: 'list', data: [card.merge(structured_output: false)] })
+      runner.refresh
+      current = registry.snapshot.lanes_for(instance_key: key(:primary)).fetch(0)
+      expect(current.lane_id).to eq(previous.lane_id)
+      expect(current.capability_evidence.fetch(:structured_output)).to be_unsupported
+      expect(current.capability_evidence.fetch(:structured_output).source).to eq(:provider_catalog)
+      expect(previous.capability_evidence.fetch(:structured_output)).to be_supported
+    end
+  end
+
+  it 'keeps physical binding public to the pipeline and outside registered runner operations' do
+    expect(runner).to respond_to(:derive_physical_id)
+    expect(runner.public_instance_methods(false)).to contain_exactly(:catalog_base_url, :auth_token, :build_callable, :build_offering_draft)
+    expect(runner.methods(false)).not_to include(:derive_physical_id)
+  end
+
+  describe 'native thinking budget binding' do
+    let(:models) { [{ id: 'sample', max_model_len: 8192 }] }
+    let(:raw_instances) { { primary: { endpoint: 'http://fixture.invalid:8000', models: { 'sample' => dialect(false) } } } }
+    let(:request) do
+      Legion::Extensions::Llm::Canonical::Request.build(
+        messages: [], metadata: { model: 'sample' },
+        thinking: Legion::Extensions::Llm::Canonical::Thinking::Config.build(enabled: true, budget: 1024)
+      )
+    end
+
+    def dialect(value)
+      { provider_capabilities: { thinking_token_budget: value } }
+    end
+
+    def chat
+      registry.snapshot.lanes_for(instance_key: key(:primary)).find { |lane| lane.operation == :chat }
+    end
+
+    def handle
+      chat.callable_handle
+    end
+
+    def verify_budget(lease, native)
+      payload = lease.callable.send(:provider).translator.render_request(request)
+      fields = [payload[:thinking_token_budget], payload.dig(:chat_template_kwargs, :thinking_budget)]
+      expect(fields).to eq(native ? [1024, nil] : [nil, 1024])
+    end
+
+    def change_binding(enabled)
+      previous = handle
+      first = previous.acquire
+      waiting = previous.acquire
+      verify_budget(first, !enabled)
+      yield
+      verify_budget(first, !enabled)
+      runner.refresh
+      expect(handle).not_to equal(previous)
+      expect(previous.state).to eq(:retiring)
+      expect { previous.acquire }.to raise_error(Legion::Extensions::Llm::Inventory::Errors::StaleCallableError)
+      current = handle.acquire
+      verify_budget(current, enabled)
+      first.release
+      expect(waiting.callable).not_to be_disconnected
+      verify_budget(waiting, !enabled)
+      waiting.release
+      expect(previous.state).to eq(:disposed)
+      expect(waiting.callable).to be_disconnected
+      expect(current.callable).not_to be_disconnected
+    ensure
+      [first, waiting, current].compact.each { |lease| lease.release unless lease.released? }
+    end
+
+    it 'rebinds both ways when the instance configuration is replaced at the same endpoint' do
+      runner.refresh
+      initial = chat.instance_key
+      [true, false].each do |enabled|
+        change_binding(enabled) do
+          raw_instances[:primary] = raw_instances[:primary].merge(models: { 'sample' => dialect(enabled) })
+        end
+        expect(chat.instance_key).to eq(initial)
+      end
+      expect(chat.instance_key.physical_id).to eq(initial.physical_id)
+    end
+
+    it 'isolates leases from in-place changes in both directions' do
+      runner.refresh
+      initial = chat.instance_key
+      [true, false].each do |enabled|
+        change_binding(enabled) do
+          raw_instances[:primary][:models]['sample'][:provider_capabilities][:thinking_token_budget] = enabled
+        end
+        expect(chat.instance_key).to eq(initial)
+      end
+      expect(chat.instance_key.physical_id).to eq(initial.physical_id)
+    end
+
+    it 'captures the same model settings for the binding and callable before catalog access' do
+      capabilities = raw_instances[:primary][:models]['sample'][:provider_capabilities]
+      allow(runner).to receive(:fetch_raw_models) do
+        capabilities[:thinking_token_budget] = true
+        models
+      end
+      runner.refresh
+      original = handle.acquire
+      verify_budget(original, false)
+      runner.refresh
+      current = handle.acquire
+      verify_budget(current, true)
+      expect(current.callable).not_to equal(original.callable)
+    ensure
+      original&.release
+      current&.release
+    end
+
+    it 'keeps the handle across unrelated changes, key types, and model ordering without mutating settings' do
+      instance = raw_instances[:primary]
+      instance[:models] = { 'sample' => dialect(true), alternate: dialect(true) }
+      runner.refresh
+      previous = handle
+      instance[:models] = { 'alternate' => dialect(true), sample: { 'provider_capabilities' => { 'thinking_token_budget' => true } } }
+      instance[:models][:sample][:enable_tools] = false
+      expected = Legion::Extensions::Llm::Utils.deep_dup(instance[:models])
+      runner.refresh
+      expect(handle).to equal(previous)
+      expect(instance[:models]).to eq(expected)
+      expect(instance[:models][:sample]['provider_capabilities']).not_to be_frozen
+    end
+
+    it 'preserves the inherited binding until an exact model explicitly enables the sampler' do
+      base = { vllm_api_base: 'http://helios:8001', vllm_api_key: 'sk-helios' }
+      [nil, {}, { sample: dialect(false) }, { sample: dialect('true') }].each do |entry|
+        expect(runner.derive_physical_id(instance_cfg: base.merge(models: entry))).to eq(helios_physical_id)
+      end
+      sample = runner.derive_physical_id(instance_cfg: base.merge(models: { sample: dialect(true) }))
+      other = runner.derive_physical_id(instance_cfg: base.merge(models: { alternate: dialect(true) }))
+      expect(sample).to start_with("#{helios_physical_id}/binding:")
+      expect(sample).not_to include('sample')
+      expect(sample).not_to include('sk-helios')
+      expect(other).not_to eq(sample)
     end
   end
 

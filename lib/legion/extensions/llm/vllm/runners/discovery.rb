@@ -1,13 +1,36 @@
 # frozen_string_literal: true
 
+require 'digest/sha2'
 require 'legion/extensions/llm/discovery/pipeline'
 require 'legion/extensions/llm/vllm/helpers/callable'
 require 'legion/extensions/llm/vllm/provider'
+require 'legion/extensions/llm/vllm/translator'
+require 'legion/json'
 
 module Legion
   module Extensions
     module Llm
       module Vllm
+        module Helpers
+          # The host publishes methods defined directly on a runner as operations.
+          # Keep the public pipeline hook inherited so it stays out of routes and tools.
+          module InstanceBinding
+            # The shared pipeline replaces a callable only when its physical binding changes.
+            def derive_physical_id(instance_cfg:, **)
+              base = super(instance_cfg:)
+              models = Legion::Extensions::Llm::SettingsCascade.lookup(instance_cfg, :models)
+              return base unless models.is_a?(Hash)
+
+              verified = models.keys.map(&:to_s).uniq.select do |model|
+                Legion::Extensions::Llm::Vllm::Translator.sampler_budget?(instance: instance_cfg, model:)
+              end
+              return base if verified.empty?
+
+              "#{base}/binding:#{::Digest::SHA256.hexdigest(Legion::JSON.dump(verified.sort))}"
+            end
+          end
+        end
+
         module Runners
           # vLLM discovery runner: ONLY the vLLM-specific work. The generic
           # reconcile / claim / activate / probe (cadence + reactive) / replace /
@@ -18,6 +41,7 @@ module Legion
           module Discovery
             extend self
             include Legion::Extensions::Llm::Discovery::Pipeline
+            include Legion::Extensions::Llm::Vllm::Helpers::InstanceBinding
 
             # ── vLLM instance-config keys ─────────────────────────────────────
             # The normalized instance config (Vllm.discover_instances) carries the
@@ -44,14 +68,18 @@ module Legion
             def build_offering_draft(instance_cfg:, instance_key:, model_id:, model_data:)
               embed_supported = Legion::Extensions::Llm::Vllm::Provider::Capabilities.embedding_model?(model_data)
               max_output = model_data[:max_output_tokens] || model_data[:max_completion_tokens]
+              capabilities = build_capability_evidence(instance_cfg:, model_id:, embed_supported:)
+              unless capabilities.key?(:structured_output) || capabilities.key?('structured_output')
+                evidence = structured_output_evidence(instance_cfg:, model_id:, model_data:, embed_supported:)
+                capabilities = capabilities.merge(structured_output: evidence) if evidence
+              end
 
               Legion::Extensions::Llm::Inventory::OfferingDraft.new(
                 provider_native_key: model_id,
                 model: model_id,
                 tier: instance_cfg[:tier] || :direct,
                 operation_evidence: build_operation_evidence(embed_supported: embed_supported),
-                capability_evidence: build_capability_evidence(instance_cfg: instance_cfg, model_id: model_id,
-                                                               embed_supported: embed_supported),
+                capability_evidence: capabilities,
                 context_evidence: build_value_evidence(model_data[:max_model_len]),
                 max_output_evidence: build_value_evidence(max_output),
                 embedding_dimensions_evidence: build_embedding_dims_evidence(model_data, embed_supported),
@@ -128,6 +156,42 @@ module Legion
                   cap.call(capability: :embedding, status: :supported, source: :provider_implementation)
               end
               result
+            end
+
+            # The vLLM chat engine implements JSON mode and JSON Schema by default.
+            # A generic OpenAI-compatible catalog alone does not establish that fact.
+            def structured_output_evidence(instance_cfg:, model_id:, model_data:, embed_supported:)
+              capabilities = model_data[:capabilities]
+              excluded = model_data[:structured_output] == false ||
+                         (capabilities.is_a?(Hash) && capabilities[:structured_output] == false)
+              if embed_supported || excluded
+                status = :unsupported
+                source = embed_supported ? :provider_implementation : :provider_catalog
+              else
+                return unless model_data[:object] == 'model' && model_data[:owned_by] == 'vllm'
+                return unless model_data[:type].nil? || model_data[:type].to_s == 'chat'
+                return unless structured_output_allowed?(instance_cfg:, model_id:)
+
+                status = :supported
+                source = :provider_implementation
+              end
+
+              Legion::Extensions::Llm::Inventory::CapabilityEvidence.new(
+                capability: :structured_output, status:, source:, observed_at: Time.now
+              )
+            end
+
+            # Leave missing evidence to the router's existing unknown-capability policy.
+            def structured_output_allowed?(instance_cfg:, model_id:)
+              cascade = Legion::Extensions::Llm::SettingsCascade
+              usage = cascade.lookup(instance_cfg, :usage)
+              return false unless usage.nil? || usage.is_a?(Hash)
+
+              inference = cascade.lookup(usage, :inference)
+              return false unless inference.nil? || inference == true
+
+              cascade.resolve_value(provider_conf: settings, instance_cfg:, model: model_id,
+                                    key: :enable_structured_output) != false
             end
 
             # Tool calling is a vLLM engine capability for every chat model, and this

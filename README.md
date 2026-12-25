@@ -114,7 +114,14 @@ The per-instance provider class. Inherits from `Legion::Extensions::Llm::Provide
 
 ### `Provider::Capabilities` (Module)
 
-Predicate methods for model capability detection. All return `true` for vLLM by default:
+`Provider::Capabilities` distinguishes chat models from embedding models.
+`Runners::Discovery` publishes [structured output](https://docs.vllm.ai/en/latest/features/structured_outputs/)
+support for chat cards that identify themselves as vLLM models in `/v1/models`
+(`object: model`, `owned_by: vllm`). Generic cards remain unverified. Embedding
+models and explicit catalog exclusions are ineligible. To opt out, set
+`enable_structured_output: false` at the provider, instance or model level.
+The most specific setting wins. For JSON Schema requests, the translator
+preserves the supplied name and uses `response` when the envelope omits it.
 
 - `chat?(model)`, `streaming?(model)`, `vision?(model)`, `functions?(model)`, `embeddings?(model)`
 - `critical_capabilities_for(model)` — returns array of active capability names
@@ -235,30 +242,32 @@ Execution flows: `Actor::FleetWorker` (receives message) -> `Runners::FleetWorke
 
 ## Thinking Mode
 
-vLLM supports a "thinking" mode that enables extended reasoning. Enable via:
+The canonical request controls thinking. Omit it to keep provider defaults,
+or pass `thinking: { enabled: false }` to disable it. A positive budget on
+an enabled request is separate from the total completion limit.
 
-**Instance-level:**
+The default wire format keeps `chat_template_kwargs.thinking_budget` as a
+legacy hint. A template can ignore it. Set the following only for a verified
+instance and served model whose runner and reasoning boundaries support
+[vLLM's sampling parameter](https://docs.vllm.ai/en/v0.27.1/features/reasoning_outputs/#thinking-budget-control).
+
 ```yaml
 extensions:
   llm:
     vllm:
       instances:
-        default:
-          enable_thinking: true
+        example:
+          models:
+            example-model:
+              provider_capabilities:
+                thinking_token_budget: true
 ```
 
-**Global:**
-```ruby
-# Legion::Settings or settings JSON
-{ llm: { providers: { vllm: { enable_thinking: true } } } }
-```
-
-**Per-request:**
-```ruby
-# Pass thinking: { enabled: true } in the chat kwargs
-```
-
-When enabled, the provider adds `chat_template_kwargs: { enable_thinking: true }` to the chat payload and strips the OpenAI-specific `reasoning_effort` key.
+For this pair the translator puts the resolved budget at the top level as
+`thinking_token_budget` and retains `chat_template_kwargs.enable_thinking`.
+This option selects a wire format only. It does not enable thinking, choose
+a model, alter routing or change `max_tokens`. Verify the actual model and
+parser on each deployment, especially when a served model name is reused.
 
 ---
 
