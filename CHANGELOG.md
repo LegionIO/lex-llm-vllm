@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.14] - 2026-12-24
+
+### Fixed
+- Keep the physical binding hook available to discovery without registering it as a runner operation, API route or MCP tool. The four existing discovery operations and model refresh behavior are unchanged.
+
 ## [0.4.13] - 2026-12-24
 
 ### Fixed

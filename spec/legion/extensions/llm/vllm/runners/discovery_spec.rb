@@ -343,6 +343,12 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
     end
   end
 
+  it 'keeps physical binding public to the pipeline and outside registered runner operations' do
+    expect(runner).to respond_to(:derive_physical_id)
+    expect(runner.public_instance_methods(false)).to contain_exactly(:catalog_base_url, :auth_token, :build_callable, :build_offering_draft)
+    expect(runner.methods(false)).not_to include(:derive_physical_id)
+  end
+
   describe 'native thinking budget binding' do
     let(:models) { [{ id: 'sample', max_model_len: 8192 }] }
     let(:raw_instances) { { primary: { endpoint: 'http://fixture.invalid:8000', models: { 'sample' => dialect(false) } } } }

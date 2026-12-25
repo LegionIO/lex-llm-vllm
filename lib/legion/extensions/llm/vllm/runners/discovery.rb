@@ -11,6 +11,26 @@ module Legion
   module Extensions
     module Llm
       module Vllm
+        module Helpers
+          # The host publishes methods defined directly on a runner as operations.
+          # Keep the public pipeline hook inherited so it stays out of routes and tools.
+          module InstanceBinding
+            # The shared pipeline replaces a callable only when its physical binding changes.
+            def derive_physical_id(instance_cfg:, **)
+              base = super(instance_cfg:)
+              models = Legion::Extensions::Llm::SettingsCascade.lookup(instance_cfg, :models)
+              return base unless models.is_a?(Hash)
+
+              verified = models.keys.map(&:to_s).uniq.select do |model|
+                Legion::Extensions::Llm::Vllm::Translator.sampler_budget?(instance: instance_cfg, model:)
+              end
+              return base if verified.empty?
+
+              "#{base}/binding:#{::Digest::SHA256.hexdigest(Legion::JSON.dump(verified.sort))}"
+            end
+          end
+        end
+
         module Runners
           # vLLM discovery runner: ONLY the vLLM-specific work. The generic
           # reconcile / claim / activate / probe (cadence + reactive) / replace /
@@ -21,6 +41,7 @@ module Legion
           module Discovery
             extend self
             include Legion::Extensions::Llm::Discovery::Pipeline
+            include Legion::Extensions::Llm::Vllm::Helpers::InstanceBinding
 
             # ── vLLM instance-config keys ─────────────────────────────────────
             # The normalized instance config (Vllm.discover_instances) carries the
@@ -35,20 +56,6 @@ module Legion
             def auth_token(instance_cfg:)
               token = instance_cfg[:vllm_api_key]
               token if token.is_a?(String) && !token.strip.empty?
-            end
-
-            # The shared pipeline replaces a callable only when its physical binding changes.
-            def derive_physical_id(instance_cfg:, **)
-              base = super(instance_cfg:)
-              models = Legion::Extensions::Llm::SettingsCascade.lookup(instance_cfg, :models)
-              return base unless models.is_a?(Hash)
-
-              verified = models.keys.map(&:to_s).uniq.select do |model|
-                Legion::Extensions::Llm::Vllm::Translator.sampler_budget?(instance: instance_cfg, model:)
-              end
-              return base if verified.empty?
-
-              "#{base}/binding:#{::Digest::SHA256.hexdigest(Legion::JSON.dump(verified.sort))}"
             end
 
             def build_callable(instance_cfg:)
