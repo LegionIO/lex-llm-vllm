@@ -293,13 +293,10 @@ module Legion
             kwargs = { enable_thinking: true }
             budget = thinking.resolved_budget
             if budget&.positive?
-              cascade = Legion::Extensions::Llm::SettingsCascade
               # Callers may pass nil, an optional object, a bare Hash or a
               # provider configuration. Only read a hash when the caller offers one.
               instance = config.to_h if config.respond_to?(:to_h)
-              model = cascade.model_scope(instance, payload.fetch(:model))
-              dialect = cascade.lookup(model, :provider_capabilities)
-              if cascade.lookup(dialect, :thinking_token_budget) == true
+              if Legion::Extensions::Llm::Vllm::Translator.sampler_budget?(instance:, model: payload.fetch(:model))
                 payload[:thinking_token_budget] = budget
               else
                 kwargs[:thinking_budget] = budget
@@ -768,6 +765,13 @@ module Legion
           include TranslatorChunkBuilderHelpers
           include TranslatorChunkHelpers
           include TranslatorRenderHelpers
+
+          def self.sampler_budget?(instance:, model:, **)
+            cascade = Legion::Extensions::Llm::SettingsCascade
+            selected = cascade.model_scope(instance, model)
+            dialect = cascade.lookup(selected, :provider_capabilities)
+            cascade.lookup(dialect, :thinking_token_budget) == true
+          end
 
           def initialize(config: nil)
             @config = config

@@ -1,8 +1,11 @@
 # frozen_string_literal: true
 
+require 'digest/sha2'
 require 'legion/extensions/llm/discovery/pipeline'
 require 'legion/extensions/llm/vllm/helpers/callable'
 require 'legion/extensions/llm/vllm/provider'
+require 'legion/extensions/llm/vllm/translator'
+require 'legion/json'
 
 module Legion
   module Extensions
@@ -32,6 +35,20 @@ module Legion
             def auth_token(instance_cfg:)
               token = instance_cfg[:vllm_api_key]
               token if token.is_a?(String) && !token.strip.empty?
+            end
+
+            # The shared pipeline replaces a callable only when its physical binding changes.
+            def derive_physical_id(instance_cfg:, **)
+              base = super(instance_cfg:)
+              models = Legion::Extensions::Llm::SettingsCascade.lookup(instance_cfg, :models)
+              return base unless models.is_a?(Hash)
+
+              verified = models.keys.map(&:to_s).uniq.select do |model|
+                Legion::Extensions::Llm::Vllm::Translator.sampler_budget?(instance: instance_cfg, model:)
+              end
+              return base if verified.empty?
+
+              "#{base}/binding:#{::Digest::SHA256.hexdigest(Legion::JSON.dump(verified.sort))}"
             end
 
             def build_callable(instance_cfg:)

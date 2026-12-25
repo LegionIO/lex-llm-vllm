@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.13] - 2026-12-24
+
+### Fixed
+- Refresh the vLLM callable when verified models gain or lose native thinking budget support at the same endpoint. In-flight requests keep their original budget format until they finish.
+
 ## [0.4.12] - 2026-12-24
 
 ### Fixed
