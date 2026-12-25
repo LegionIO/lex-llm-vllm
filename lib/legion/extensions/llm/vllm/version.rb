@@ -4,7 +4,7 @@ module Legion
   module Extensions
     module Llm
       module Vllm
-        VERSION = '0.4.11'
+        VERSION = '0.4.12'
       end
     end
   end

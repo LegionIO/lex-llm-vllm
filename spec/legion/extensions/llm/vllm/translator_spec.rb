@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'open3'
+require 'rbconfig'
 
 RSpec.describe Legion::Extensions::Llm::Vllm::Translator do
   subject(:translator) { described_class.new }
@@ -98,6 +100,56 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Translator do
       req = canonical::Request.build(messages: [], metadata: { model: 'm' },
                                      thinking: canonical::Thinking::Config.build(effort: 'high'))
       expect(translator.render_request(req)[:chat_template_kwargs]).to eq(enable_thinking: true, thinking_budget: 16_384)
+    end
+
+    it 'renders positive budgets when loaded standalone, with or without caller configuration' do
+      script = <<~RUBY
+        require 'legion/extensions/llm/vllm/translator'
+
+        request = Legion::Extensions::Llm::Canonical::Request.build(
+          messages: [], metadata: { model: 'selected' },
+          thinking: Legion::Extensions::Llm::Canonical::Thinking::Config.build(budget: 1024),
+          params: Legion::Extensions::Llm::Canonical::Params.build(max_tokens: 16_384)
+        )
+        models = { selected: { provider_capabilities: { thinking_token_budget: true } } }
+        configs = [nil, Object.new, {}, { models: models }, Struct.new(:models).new(models)]
+        results = configs.map do |config|
+          translator = Legion::Extensions::Llm::Vllm::Translator.new(config: config)
+          translator.render_request(request).slice(:max_tokens, :chat_template_kwargs, :thinking_token_budget)
+        end
+        puts Legion::JSON.dump(results)
+      RUBY
+      stdout, stderr, status = Open3.capture3(RbConfig.ruby, '-Ilib', '-rbundler/setup', '-e', script)
+      expect(status).to be_success, stderr
+      legacy = { max_tokens: 16_384, chat_template_kwargs: { enable_thinking: true, thinking_budget: 1024 } }
+      native = { max_tokens: 16_384, chat_template_kwargs: { enable_thinking: true }, thinking_token_budget: 1024 }
+      expect(Legion::JSON.load(stdout)).to eq([legacy, legacy, legacy, native, native])
+    end
+
+    it 'uses the native sampler only for the selected model on the verified instance' do
+      models = { 'verified' => { 'provider_capabilities' => { 'thinking_token_budget' => true } } }
+      provider = Legion::Extensions::Llm::Vllm::Provider.new(vllm_api_base: 'http://fixture.invalid', models: models)
+      request = canonical::Request.from_hash(fixture_with_model('canonical_thinking_request', model: 'verified'))
+      wire = provider.translator.render_request(request)
+      expect(wire[:chat_template_kwargs]).to eq(enable_thinking: true)
+      expect(wire[:thinking_token_budget]).to eq(4096)
+      expect(wire[:max_tokens]).to eq(request.params&.max_tokens)
+      other = request.with(metadata: { model: 'other' })
+      expect(provider.translator.render_request(other)[:chat_template_kwargs]).to eq(enable_thinking: true, thinking_budget: 4096)
+      expect(provider.translator.render_request(other)).not_to have_key(:thinking_token_budget)
+    end
+
+    it 'keeps enabled, disabled and absent thinking distinct when the sampler is available' do
+      renderer = described_class.new(config: { models: { verified: { provider_capabilities: { thinking_token_budget: true } } } })
+      request = canonical::Request.build(messages: [], stream: true, metadata: { model: 'verified' })
+      expect(renderer.render_request(request).keys & %i[thinking_token_budget chat_template_kwargs]).to be_empty
+      disabled = request.with(thinking: canonical::Thinking::Config.build(enabled: false, budget: 1024))
+      expect(renderer.render_request(disabled)[:chat_template_kwargs]).to eq(enable_thinking: false)
+      expect(renderer.render_request(disabled)).not_to have_key(:thinking_token_budget)
+      enabled = request.with(thinking: canonical::Thinking::Config.build(enabled: true))
+      expect(renderer.render_request(enabled)).not_to have_key(:thinking_token_budget)
+      effort = request.with(thinking: canonical::Thinking::Config.build(effort: 'low'))
+      expect(renderer.render_request(effort)[:thinking_token_budget]).to eq(1024)
     end
 
     it 'renders tool_choice as named function for explicit choice' do

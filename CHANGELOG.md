@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.12] - 2026-12-24
+
+### Fixed
+- Send the canonical thinking budget as vLLM's sampling parameter for verified instance and model pairs. Other backends keep the existing template hint. Omitted and disabled thinking and the total output limit are unchanged.
+
 ## [0.4.11] - 2026-12-24
 
 ### Fixed

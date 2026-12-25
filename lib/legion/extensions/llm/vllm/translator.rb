@@ -3,6 +3,7 @@
 require 'legion/extensions/llm/canonical'
 require 'legion/extensions/llm/responses/thinking_extractor'
 require 'legion/extensions/llm/responses/tool_arguments'
+require 'legion/extensions/llm/settings_cascade'
 require 'legion/extensions/llm/stop_reason_mapping'
 require 'legion/json'
 require 'legion/logging'
@@ -275,10 +276,8 @@ module Legion
         # The canonical request is the SOLE authority on thinking intent
         # (R4). A nil thinking config renders a silent wire; enabled: false
         # renders enable_thinking:false (forcing a default-ON model off);
-        # enabled: true renders enable_thinking:true plus the resolved budget
-        # as the dialect's documented thinking_budget. The budget axis consults
-        # Thinking::Config#resolved_budget (the cross-axis derivation the
-        # canonical config exists for) — there is no params dual-home.
+        # Use the sampling field only for verified instance and model pairs.
+        # Neither the sampling field nor the template hint can turn thinking on.
         module TranslatorThinkingHelpers
           private
 
@@ -293,12 +292,24 @@ module Legion
 
             kwargs = { enable_thinking: true }
             budget = thinking.resolved_budget
-            kwargs[:thinking_budget] = budget if budget&.positive?
+            if budget&.positive?
+              cascade = Legion::Extensions::Llm::SettingsCascade
+              # Callers may pass nil, an optional object, a bare Hash or a
+              # provider configuration. Only read a hash when the caller offers one.
+              instance = config.to_h if config.respond_to?(:to_h)
+              model = cascade.model_scope(instance, payload.fetch(:model))
+              dialect = cascade.lookup(model, :provider_capabilities)
+              if cascade.lookup(dialect, :thinking_token_budget) == true
+                payload[:thinking_token_budget] = budget
+              else
+                kwargs[:thinking_budget] = budget
+              end
+            end
 
             payload[:chat_template_kwargs] = kwargs
             log.debug do
               'vLLM translator thinking via chat_template_kwargs ' \
-                "enable_thinking=true budget=#{kwargs[:thinking_budget].inspect}"
+                "enable_thinking=true budget=#{budget.inspect} sampler_budget=#{payload.key?(:thinking_token_budget)}"
             end
           end
         end
