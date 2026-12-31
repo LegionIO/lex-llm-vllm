@@ -11,6 +11,14 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Translator do
 
   let(:canonical) { Legion::Extensions::Llm::Canonical }
 
+  it 'parses a String wire chunk through native JSON without losing nested wire keys' do
+    frame = { id: 'stream-json', choices: [{ delta: { content: 'hello' }, finish_reason: nil }] }
+    chunk = translator.parse_chunk(Legion::JSON.dump(frame))
+    expect(chunk.type).to eq(:text_delta)
+    expect(chunk.delta).to eq('hello')
+    expect(chunk.request_id).to eq('stream-json')
+  end
+
   describe '#parse_chunk text deltas' do
     it 'parses a text delta without raising' do
       data = { 'id' => 'c1', 'model' => 'qwen',

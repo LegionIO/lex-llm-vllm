@@ -19,7 +19,7 @@ module Legion
           end
 
           def reset_prefix_cache(reset_running_requests: nil, reset_external: nil, **)
-            log.debug do
+            log.info do
               "resetting vLLM prefix cache reset_running_requests=#{reset_running_requests.inspect} " \
                 "reset_external=#{reset_external.inspect}"
             end
@@ -27,22 +27,20 @@ module Legion
           end
 
           def reset_mm_cache(**)
-            log.debug { 'resetting vLLM multimodal cache' }
+            log.info { 'resetting vLLM multimodal cache' }
             connection.post(reset_mm_cache_url, {}).body
           end
 
           def sleep(level: 1, **)
-            log.debug { "putting vLLM worker to sleep level=#{level.inspect}" }
+            log.info { "putting vLLM worker to sleep level=#{level.inspect}" }
             connection.post(with_query(sleep_url, level:), {}).body
           end
 
           def wake_up(tags: nil, **)
-            log.debug { "waking vLLM worker tags=#{Array(tags).inspect}" }
+            log.info { "waking vLLM worker tags=#{Array(tags).inspect}" }
             query = Array(tags).map { |tag| ['tags', tag] }
             connection.post(with_query(wake_up_url, query), {}).body
           end
-
-          private
 
           def fetch_model_detail(model_name)
             # vLLM provides context_length via /v1/models during discovery.
@@ -68,9 +66,9 @@ module Legion
           end
         end
 
-        # ── Canonical request bridge helpers (private) ────────────────────────
+        # ── Canonical request bridge helpers ────────────────────────
 
-        # Private helpers for building the vLLM Canonical::Request (the
+        # Provider helpers for building the vLLM Canonical::Request (the
         # provider-native dialect shape with the folded system prompt) from
         # the canonical values the base funnel delivers. Canonical
         # normalization (messages/tools/params/thinking) is the
@@ -78,9 +76,7 @@ module Legion
         # vLLM dialect concerns (system extraction, schema into
         # response_format, model into metadata).
         module ProviderCanonicalRequestBridge
-          private
-
-          def build_canonical_request(messages:, tools:, tool_prefs:, model:, stream:, schema:, thinking:, params:)
+          def build_canonical_request(messages:, tools:, tool_prefs:, model:, stream:, schema:, thinking:, params:, **)
             Legion::Extensions::Llm::Canonical::Request.build(
               messages: messages,
               system: extract_system_prompt(messages),
@@ -158,14 +154,12 @@ module Legion
           end
         end
 
-        # ── Render + parse helpers (private) ─────────────────────────────────
+        # ── Render + parse helpers ─────────────────────────────────
 
-        # Private helpers for the render and parse boundaries (08 R1/R2):
+        # Provider helpers for the render and parse boundaries (08 R1/R2):
         # render FROM canonical values, parse TO canonical types.
         module ProviderRenderParseHelpers
-          private
-
-          def render_payload(messages, tools:, tool_prefs:, model:, stream:, schema:, thinking:, params:)
+          def render_payload(messages, tools:, tool_prefs:, model:, stream:, schema:, thinking:, params:, **)
             canonical_req = build_canonical_request(
               messages: messages, tools: tools, tool_prefs: tool_prefs, model: model,
               stream: stream, schema: schema, thinking: thinking, params: params
@@ -184,7 +178,12 @@ module Legion
             response = connection.post(completion_url, payload) do |request|
               request.headers = additional_headers.merge(request.headers) unless additional_headers.empty?
             end
-            translator.parse_completion(wire: response.body, request: payload)
+            parsed = translator.parse_completion(wire: response.body, request: payload)
+            log.debug do
+              "vLLM completion parsed model=#{parsed.model} stop_reason=#{parsed.stop_reason} " \
+                "tool_calls=#{parsed.tool_calls.size}"
+            end
+            parsed
           end
 
           def build_chunk(data)
@@ -213,7 +212,7 @@ module Legion
             # ensure_configured! / configured? contract), and there is no
             # localhost or sibling-endpoint fallback anywhere.
             def configuration_requirements = %i[vllm_api_base]
-            def capabilities = Capabilities
+            def capabilities = Legion::Extensions::Llm::Vllm::Provider::Capabilities
           end
 
           # Capability predicates for vLLM OpenAI-compatible model
@@ -222,33 +221,33 @@ module Legion
           # chat or streaming, a chat model does not serve embeds. The static
           # every-model-`streaming` claims are deleted.
           module Capabilities
-            module_function
+            class << self
+              # The one model-type predicate, shared with the discovery runner's
+              # build_offering_draft. The catalog path hands string-keyed wire
+              # hashes; the discovery path hands symbol-keyed JSON — both shapes
+              # resolve here.
+              def embedding_model?(model)
+                data = model.is_a?(Hash) ? model : {}
+                type = data[:type] || data['type']
+                model_caps = data[:capabilities] || data['capabilities']
+                type.to_s == 'embedding' ||
+                  (model_caps.is_a?(Array) && model_caps.include?('embedding'))
+              end
 
-            # The one model-type predicate, shared with the discovery runner's
-            # build_offering_draft. The catalog path hands string-keyed wire
-            # hashes; the discovery path hands symbol-keyed JSON — both shapes
-            # resolve here.
-            def embedding_model?(model)
-              data = model.is_a?(Hash) ? model : {}
-              type = data[:type] || data['type']
-              model_caps = data[:capabilities] || data['capabilities']
-              type.to_s == 'embedding' ||
-                (model_caps.is_a?(Array) && model_caps.include?('embedding'))
-            end
+              def chat?(model) = !embedding_model?(model)
+              def streaming?(model) = !embedding_model?(model)
+              def vision?(_model) = false
+              def functions?(_model) = false
+              def embeddings?(model) = embedding_model?(model)
 
-            def chat?(model) = !embedding_model?(model)
-            def streaming?(model) = !embedding_model?(model)
-            def vision?(_model) = false
-            def functions?(_model) = false
-            def embeddings?(model) = embedding_model?(model)
-
-            def critical_capabilities_for(model)
-              [
-                ('streaming' if streaming?(model)),
-                ('function_calling' if functions?(model)),
-                ('vision' if vision?(model)),
-                ('embeddings' if embeddings?(model))
-              ].compact
+              def critical_capabilities_for(model)
+                [
+                  ('streaming' if streaming?(model)),
+                  ('function_calling' if functions?(model)),
+                  ('vision' if vision?(model)),
+                  ('embeddings' if embeddings?(model))
+                ].compact
+              end
             end
           end
 

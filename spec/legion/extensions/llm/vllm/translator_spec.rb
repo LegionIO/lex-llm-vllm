@@ -36,7 +36,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Translator do
     # §9: the executor selects an exact model before render_request is called; specs
     # must mirror that invariant so the translator's ArgumentError guard is never
     # tripped by missing test data.
-    def fixture_with_model(name, model: 'gemma-3-27b')
+    def fixture_with_model(name, model: 'gemma-3-27b', **)
       base = Canonical::Conformance.fixture_symbolized(name)
       base.merge(metadata: { model: model })
     end

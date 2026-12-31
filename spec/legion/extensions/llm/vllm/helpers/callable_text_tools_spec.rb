@@ -26,6 +26,20 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Helpers::Callable do
     end
   end
 
+  it 'keeps programming and contract errors visible instead of normalizing them as provider failures' do
+    [ArgumentError, NameError, TypeError, NotImplementedError].each do |type|
+      error = type.new('programming defect')
+      expect { callable.normalize_dispatch_error(error: error, trace: 'extra') }.to(raise_error { |raised| expect(raised).to equal(error) })
+    end
+  end
+
+  it 'classifies the actual model-loading signal at the production Callable boundary' do
+    error = Faraday::ServerError.new('not ready', { status: 503, body: 'model is still loading' })
+    outcome = callable.normalize_dispatch_error(error: error)
+    expect(outcome.kind).to eq(:model_not_ready)
+    expect(outcome.kind).not_to eq(:instance_unavailable)
+  end
+
   it 'rejects the withdrawn submission option before either completion path reaches HTTP' do
     [true, false].each do |value|
       expect { callable.chat(messages, model: 'sample', submit_once: value) }

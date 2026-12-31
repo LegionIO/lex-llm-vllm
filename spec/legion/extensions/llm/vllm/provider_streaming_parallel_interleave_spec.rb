@@ -5,7 +5,7 @@ require 'legion/extensions/llm/vllm/provider'
 
 # N×N deterministic encode of the 2026-08-03 dead-stop root cause.
 #
-# Live capture (codex_matt_dead_stop_logs.log) showed vLLM streaming two
+# Live capture (captured_parallel_tool_calls.log) showed vLLM streaming two
 # parallel tool calls; when argument fragments for index 0 and index 1
 # INTERLEAVE, the StreamAccumulator appends nil-id fragments to
 # @latest_tool_call_id (recency) instead of correlating by the wire
@@ -20,7 +20,7 @@ require 'legion/extensions/llm/vllm/provider'
 RSpec.describe Legion::Extensions::Llm::Vllm::Provider do
   let(:provider) { described_class.allocate }
 
-  def tool_delta(index:, arguments:, id: nil, name: nil)
+  def tool_delta(index:, arguments:, id: nil, name: nil, **)
     call = { 'index' => index, 'function' => { 'arguments' => arguments } }
     call['id'] = id if id
     call['function']['name'] = name if name

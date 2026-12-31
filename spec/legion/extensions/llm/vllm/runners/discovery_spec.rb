@@ -157,8 +157,10 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
         override = runner.dup
         allow(override).to receive(:settings).and_return(settings_tree)
         supplied = {}.freeze
-        override.define_singleton_method(:build_capability_evidence) do |instance_cfg:, model_id:, embed_supported:|
-          raise 'unexpected arguments' unless instance_cfg.empty? && model_id == 'gemma-4-31b-it' && !embed_supported
+        override.define_singleton_method(:build_capability_evidence) do |instance_cfg:, model_id:, embed_supported:, **extra|
+          unless instance_cfg.empty? && model_id == 'gemma-4-31b-it' && !embed_supported && extra.empty?
+            raise 'unexpected arguments'
+          end
 
           supplied
         end
@@ -210,6 +212,21 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
         settings_tree[:models] = { native[:id] => { 'enable_structured_output' => false } }
         cfg = { enable_structured_output: true, capabilities: { structured_output: true } }
         expect(cap(build_for(cfg, native), :structured_output)).to be_nil
+      end
+    end
+
+    it 'honors model and setting String keys through the native settings cascade' do
+      config = { 'models' => { 'gemma-4-31b-it' => { 'enable_tools' => false } } }
+      evidence = cap(build(config), :tools)
+      expect(evidence).to be_unknown
+      expect(evidence.source).to eq(:model_override)
+    end
+
+    it 'publishes the known negative completion, streaming and tool facts for embedding-only models' do
+      draft = build_for({}, { id: 'embedding-only', type: 'embedding' })
+      %i[completion streaming tools].each do |name|
+        expect(cap(draft, name)).to be_unsupported
+        expect(cap(draft, name).source).to eq(:provider_implementation)
       end
     end
 
@@ -345,8 +362,45 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
 
   it 'keeps physical binding public to the pipeline and outside registered runner operations' do
     expect(runner).to respond_to(:derive_physical_id)
-    expect(runner.public_instance_methods(false)).to contain_exactly(:catalog_base_url, :auth_token, :build_callable, :build_offering_draft)
+    expect(runner.public_instance_methods(false)).to be_empty
+    expect(runner).to respond_to(:catalog_base_url, :auth_token, :build_callable, :build_offering_draft, :refresh)
     expect(runner.methods(false)).not_to include(:derive_physical_id)
+  end
+
+  describe 'native publication preserves chat facts and separates missing and denied evidence' do
+    let(:models) do
+      [
+        { id: 'chat-card', type: 'chat', object: 'model', owned_by: 'vllm', max_model_len: 8192 },
+        { id: 'generic-card', type: 'chat', object: 'model', owned_by: 'generic', max_model_len: 8192 },
+        { id: 'denied-card', type: 'chat', object: 'model', owned_by: 'vllm', structured_output: false, max_model_len: 8192 },
+        { id: 'embedding-card', type: 'embedding', object: 'model', owned_by: 'vllm', max_model_len: 512 }
+      ]
+    end
+
+    it 'publishes validated available native lanes without weakening non-embedding catalog eligibility' do
+      runner.refresh
+      snapshot = registry.snapshot
+      expect(snapshot.instance(instance_key: key(:apollo)).availability.state).to eq(:available)
+      lanes = snapshot.lanes_for(instance_key: key(:apollo))
+      chat = lanes.find { |lane| lane.model == 'chat-card' && lane.operation == :chat }
+      expect(chat).not_to be_nil
+      draft = runner.build_offering_draft(instance_cfg: raw_instances[:apollo], instance_key: key(:apollo),
+                                          model_id: 'chat-card', model_data: models.first)
+      expect(draft.operation_evidence.fetch(:stream_chat)).to be_supported
+      %i[completion streaming tools structured_output].each do |capability|
+        expect(chat.capability_evidence.fetch(capability)).to be_supported
+      end
+      generic = lanes.find { |lane| lane.model == 'generic-card' && lane.operation == :chat }
+      denied = lanes.find { |lane| lane.model == 'denied-card' && lane.operation == :chat }
+      expect(generic.capability_evidence).not_to have_key(:structured_output)
+      expect(denied.capability_evidence.fetch(:structured_output)).to be_unsupported
+      embedding = lanes.find { |lane| lane.model == 'embedding-card' && lane.operation == :embed }
+      expect(embedding).not_to be_nil
+      %i[completion streaming tools structured_output].each do |capability|
+        expect(embedding.capability_evidence.fetch(capability)).to be_unsupported
+      end
+      expect(lanes.any? { |lane| lane.model == 'embedding-card' && lane.operation == :chat }).to be(false)
+    end
   end
 
   describe 'native thinking budget binding' do
@@ -535,7 +589,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
       allow(runner).to receive(:fetch_raw_models).and_raise(Faraday::ConnectionFailed, 'connection refused')
 
       expect { runner.build_offerings(instance_cfg: cfg, instance_key: key(:apollo)) }
-        .to raise_error(runner::CatalogFetchFailure, /Faraday::ConnectionFailed/)
+        .to raise_error(Legion::Extensions::Llm::Vllm::Runners::Discovery::CatalogFetchFailure, /Faraday::ConnectionFailed/)
     end
 
     it 'raises CatalogFetchFailure for a non-2xx catalog response' do
@@ -547,7 +601,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
       allow(runner).to receive(:build_connection).and_return(conn)
 
       expect { runner.fetch_raw_models(instance_cfg: cfg) }
-        .to raise_error(runner::CatalogFetchFailure, /HTTP 500/)
+        .to raise_error(Legion::Extensions::Llm::Vllm::Runners::Discovery::CatalogFetchFailure, /HTTP 500/)
     end
 
     it 'keeps a published snapshot when the catalog fetch fails on an active instance' do

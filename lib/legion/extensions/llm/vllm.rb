@@ -24,7 +24,9 @@ module Legion
         extend Legion::Extensions::Llm::AutoRegistration
 
         PROVIDER_FAMILY = :vllm
-        DEFAULT_INSTANCE_TIER = { tier: :direct, capabilities: {}, provider_capabilities: { streaming: true } }.freeze
+        DEFAULT_INSTANCE_TIER = {
+          tier: :direct, capabilities: {}.freeze, provider_capabilities: { streaming: true }.freeze
+        }.freeze
 
         def self.default_settings
           ::Legion::Extensions::Llm.provider_settings(
@@ -67,7 +69,7 @@ module Legion
 
               next if normalized[:vllm_api_base].to_s.strip.empty?
 
-              instances[name.to_sym] = DEFAULT_INSTANCE_TIER.merge(normalized)
+              instances[name.to_sym] = Legion::Extensions::Llm::Utils.deep_dup(DEFAULT_INSTANCE_TIER).merge(normalized)
             end
           end
           log.debug { "discovered #{instances.size} vLLM instance(s): #{instances.keys.join(', ')}" }

@@ -60,34 +60,30 @@ require 'legion/extensions/llm/vllm'
 # *_spec.rb files in the kit dir — those are lex-llm-internal test suites
 # (they require lex-llm's spec support/ files, which are not on this gem's
 # load path); the kit content is the shared-example files.
-if Gem.loaded_specs['lex-llm']
-  kit_path = File.join(Gem.loaded_specs['lex-llm'].full_gem_path, 'spec/legion/extensions/llm/conformance')
-  Dir[File.join(kit_path, '**', '*.rb')].each do |f|
-    require f unless File.basename(f).end_with?('_spec.rb')
-  end
+kit_path = File.join(Gem.loaded_specs.fetch('lex-llm').full_gem_path, 'spec/legion/extensions/llm/conformance')
+Dir[File.join(kit_path, '**', '*.rb')].each do |f|
+  require f unless File.basename(f).end_with?('_spec.rb')
 end
 
-if defined?(Legion::Logging)
-  # Ruby 4 treats File::NULL passed as a String as a logger with no logdev;
-  # legion-logging then deliberately falls back to stdout. Keep a real IO
-  # sink so the required JSON-to-file RSpec run remains zero-stdout.
-  null_logger = Logger.new(StringIO.new)
-  null_logger.level = Logger::DEBUG
-  Legion::Logging.instance_variable_set(:@log, null_logger)
-  Legion::Logging.instance_variable_set(
-    :@current_settings,
-    {
-      level: :debug,
-      format: :text,
-      async: false,
-      trace: false,
-      trace_size: 0,
-      extended: false,
-      log_file: nil,
-      log_stdout: false,
-      include_pid: false,
-      color: false
-    }.freeze
-  )
-  Legion::Logging.instance_variable_set(:@configuration_generation, Legion::Logging.configuration_generation + 1)
-end
+# Ruby 4 treats File::NULL passed as a String as a logger with no logdev;
+# legion-logging then deliberately falls back to stdout. Keep a real IO
+# sink so the required JSON-to-file RSpec run remains zero-stdout.
+null_logger = Logger.new(StringIO.new)
+null_logger.level = Logger::DEBUG
+Legion::Logging.instance_variable_set(:@log, null_logger)
+Legion::Logging.instance_variable_set(
+  :@current_settings,
+  {
+    level: :debug,
+    format: :text,
+    async: false,
+    trace: false,
+    trace_size: 0,
+    extended: false,
+    log_file: nil,
+    log_stdout: false,
+    include_pid: false,
+    color: false
+  }.freeze
+)
+Legion::Logging.instance_variable_set(:@configuration_generation, Legion::Logging.configuration_generation + 1)

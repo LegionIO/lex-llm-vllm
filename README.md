@@ -63,8 +63,9 @@ authentication, callable and offering hooks to
 The shared actor refreshes at startup and on its configured interval. It reads
 `instances.default.discovery_interval`, then `discovery.interval_seconds`, with
 a 300-second fallback. The pipeline owns catalog access, readiness, callable
-replacement, publication and retirement. The binding hook is inherited and
-stays outside the runner's directly registered operations.
+replacement, publication and retirement. Catalog, binding and evidence hooks live
+on the discovery helper owner.
+The timer calls the native pipeline directly; these hooks are not registered jobs.
 
 `/v1/models` supplies per-model evidence, including `max_model_len`. Chat and
 embedding models advertise their separate operations. Revision evidence comes
@@ -142,6 +143,14 @@ the shared responder's eligibility checks. `Actor::FleetWorker` delegates to
 and remote exposure are separate framework decisions; eligibility alone does
 not establish delivery. The adapter does not own a second fleet routing policy.
 
+## Logging
+
+State-changing management calls and fleet request entry log at `info`. Provider
+rendering, parsed reply metadata and Callable operations log at `debug`; failures
+use the native exception logger at `warn` or `error`. Provider outcomes retain
+their bounded class-name reasons. A model-loading response remains request-local,
+and programming/contract errors stay visible to their caller.
+
 ## Management endpoints
 
 | Provider method | HTTP operation |
@@ -163,7 +172,9 @@ Call management operations only under the deployment's normal operator controls.
 | `llm/vllm/helpers/callable.rb` | Shared callable boundary |
 | `llm/vllm/provider.rb` | Provider rendering, request-bound sync parsing and management |
 | `llm/vllm/translator.rb` | Canonical request/response and chunk translation |
-| `llm/vllm/runners/discovery.rb` | Catalog evidence and binding hooks |
+| `llm/vllm/runners/discovery.rb` | Local native discovery pipeline receiver |
+| `llm/vllm/helpers/discovery.rb` | Provider catalog evidence and binding hooks |
+| `llm/vllm/helpers/fleet_worker.rb` | Fleet envelope metadata observation |
 | `llm/vllm/actors/discovery.rb` | Shared discovery actor subclass |
 | `llm/vllm/{actors,runners}/fleet_worker.rb` | Native fleet responder integration |
 

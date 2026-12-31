@@ -4,6 +4,7 @@ require 'legion/extensions/llm/canonical'
 require 'legion/extensions/llm/responses/thinking_extractor'
 require 'legion/extensions/llm/responses/tool_arguments'
 require 'legion/extensions/llm/settings_cascade'
+require 'legion/extensions/llm/utils'
 require 'legion/extensions/llm/stop_reason_mapping'
 require 'legion/json'
 require 'legion/logging'
@@ -16,8 +17,6 @@ module Legion
 
         # Formats canonical messages and content blocks into OpenAI wire shapes.
         module TranslatorMessageHelpers
-          private
-
           def format_messages(request)
             non_system = request.messages&.reject { |m| m.role.to_s == 'system' } || []
             messages = format_request_messages(non_system)
@@ -72,7 +71,7 @@ module Legion
 
           def format_content_block(block)
             case block.type
-            when :tool_use then { type: 'text', text: Legion::JSON.generate(block.input || {}) }
+            when :tool_use then { type: 'text', text: Legion::JSON.dump(block.input || {}) }
             when :image    then build_image_block(block)
             else                { type: 'text', text: block.text.to_s }
             end
@@ -94,8 +93,6 @@ module Legion
 
         # Formats tool-call entries (in assistant messages) into OpenAI wire shape.
         module TranslatorToolCallHelpers
-          private
-
           # V11: message tool_calls are Array<Canonical::ToolCall> (the
           # canonical contract) — the Hash-shape repair branch is deleted.
           def format_message_tool_calls(tool_calls)
@@ -108,7 +105,7 @@ module Legion
             tool_call = coerce_tool_call_to_history(tool_call_entry)
             args = tool_call.arguments || {}
             { id: tool_call.id.to_s, type: 'function',
-              function: { name: tool_call.name.to_s, arguments: Legion::JSON.generate(args) } }
+              function: { name: tool_call.name.to_s, arguments: Legion::JSON.dump(args) } }
           end
 
           def coerce_tool_call_to_history(entry)
@@ -123,8 +120,6 @@ module Legion
 
         # Renders tool definitions and tool-choice hints into OpenAI wire format.
         module TranslatorToolHelpers
-          private
-
           # V11: the tools boundary is strict (Hash<name,
           # Canonical::ToolDefinition> — enforced at the funnel by H3,
           # normalized by Canonical::Request) — the gem's own Hash-tolerant
@@ -192,8 +187,6 @@ module Legion
             presence_penalty: :presence_penalty,
             response_format: :response_format
           }.freeze
-
-          private
 
           # V11: the request boundary is strict (Canonical::Request.
           # normalize_params! — params is Canonical::Params or nil, nil
@@ -280,8 +273,6 @@ module Legion
         # Use the sampling field only for verified instance and model pairs.
         # Neither the sampling field nor the template hint can turn thinking on.
         module TranslatorThinkingHelpers
-          private
-
           def apply_thinking_config(payload, request, **)
             thinking = request.thinking
             return unless thinking.is_a?(Legion::Extensions::Llm::Canonical::Thinking::Config)
@@ -324,9 +315,7 @@ module Legion
         # stamps the actual source at execution; stamping :client on every
         # response call was a reconstructed attribution fact.
         module TranslatorToolCallParseHelpers
-          private
-
-          def offered_text_tools(request:)
+          def offered_text_tools(request:, **)
             choice = request[:tool_choice]
             format = request[:response_format]
             format = format[:type] || format['type'] if format.is_a?(Hash)
@@ -336,7 +325,7 @@ module Legion
             choice.is_a?(Hash) ? names & [choice.dig(:function, :name)] : names
           end
 
-          def synthesize_tool_calls_from_content(content, offered:)
+          def synthesize_tool_calls_from_content(content, offered:, **)
             return [] if offered && offered.empty?
             return [] unless content.is_a?(String) && !content.empty?
 
@@ -352,7 +341,7 @@ module Legion
             try_parse_tool_calls_from_text(json_match[0], offered: offered) || []
           end
 
-          def try_parse_tool_calls_from_text(text, offered:)
+          def try_parse_tool_calls_from_text(text, offered:, **)
             parsed = Legion::JSON.load(text)
             return [] unless parsed.is_a?(Hash)
 
@@ -384,8 +373,6 @@ module Legion
 
         # Parses vLLM/OpenAI-compatible completion responses into Canonical::Response.
         module TranslatorResponseHelpers
-          private
-
           def extract_thinking_metadata(message)
             {
               reasoning_content: message['reasoning_content'],
@@ -407,7 +394,7 @@ module Legion
                                                                signature: extraction.signature)
           end
 
-          def resolve_tool_calls(extraction, message, request:)
+          def resolve_tool_calls(extraction, message, request:, **)
             tool_calls = parse_tool_calls(message['tool_calls'])
             return tool_calls unless tool_calls.empty?
 
@@ -479,7 +466,7 @@ module Legion
               raw.dig('output_tokens_details', 'reasoning_tokens')
           end
 
-          def build_canonical_response(wire, request:)
+          def build_canonical_response(wire, request:, **)
             choice = Array(wire['choices']).first || {}
             message = choice['message'] || {}
             thinking_meta = extract_thinking_metadata(message)
@@ -502,9 +489,7 @@ module Legion
 
         # Builds specific Canonical::Chunk variants used by TranslatorChunkHelpers.
         module TranslatorChunkBuilderHelpers
-          private
-
-          def build_thinking_delta_chunk(reasoning, content, request_id, stop_reason:, usage:)
+          def build_thinking_delta_chunk(reasoning, content, request_id, stop_reason:, usage:, **)
             no_content = content.to_s.empty?
             Legion::Extensions::Llm::Canonical::Chunk.thinking_delta(
               delta: reasoning, request_id: request_id,
@@ -529,7 +514,7 @@ module Legion
           # index and appends by nil id. A full Canonical::ToolCall is wrong here —
           # its arguments member is Hash-only (O03a) and the accumulator reads the
           # fragment by symbol keys.
-          def build_tool_call_delta_chunk(first_call, request_id, stop_reason: nil, usage: nil)
+          def build_tool_call_delta_chunk(first_call, request_id, stop_reason: nil, usage: nil, **)
             function = first_call.fetch('function', {})
             Legion::Extensions::Llm::Canonical::Chunk.tool_call_delta(
               tool_call: {
@@ -544,7 +529,7 @@ module Legion
             )
           end
 
-          def parse_text_delta_with_thinking(content, request_id, data, stop_reason: nil, usage: nil)
+          def parse_text_delta_with_thinking(content, request_id, data, stop_reason: nil, usage: nil, **)
             Legion::Extensions::Llm::Canonical::Chunk.text_delta(
               delta: content, request_id: request_id, index: data['index'],
               stop_reason: stop_reason, usage: usage
@@ -556,14 +541,12 @@ module Legion
 
         # Parses vLLM SSE stream chunks into Canonical::Chunk objects.
         module TranslatorChunkHelpers
-          private
-
           def coerce_chunk_input(raw)
             return nil if raw.nil?
             return nil if raw.is_a?(String) && (raw == '[DONE]' || raw.strip.empty?)
             return raw if raw.is_a?(Hash)
 
-            Legion::JSON.load(raw)
+            Legion::Extensions::Llm::Utils.deep_stringify_keys(Legion::JSON.load(raw))
           end
 
           def error_chunk_from_hash(data)
@@ -617,7 +600,7 @@ module Legion
             chunks.size == 1 ? chunks.first : chunks
           end
 
-          def parse_thinking_or_text_delta(delta, request_id, stop_reason:, usage:)
+          def parse_thinking_or_text_delta(delta, request_id, stop_reason:, usage:, **)
             reasoning = delta['reasoning_content'] || delta['reasoning']
             unless reasoning.to_s.empty?
               return parse_reasoning_delta(reasoning, delta['content'], request_id,
@@ -629,7 +612,7 @@ module Legion
             parse_text_delta_with_thinking(content, request_id, delta, stop_reason: stop_reason, usage: usage)
           end
 
-          def parse_reasoning_delta(reasoning, content, request_id, stop_reason:, usage:)
+          def parse_reasoning_delta(reasoning, content, request_id, stop_reason:, usage:, **)
             thinking_chunk = build_thinking_delta_chunk(reasoning, content, request_id,
                                                         stop_reason: stop_reason, usage: usage)
             return thinking_chunk if content.to_s.empty?
@@ -692,10 +675,8 @@ module Legion
 
         # ── Render helpers ────────────────────────────────────────────────────
 
-        # Private render-request helpers extracted from Translator to reduce ClassLength.
+        # Render-request helpers extracted from Translator to reduce ClassLength.
         module TranslatorRenderHelpers
-          private
-
           # OpenAI `stream_options.include_usage` asks the server to emit a final
           # usage-only chunk (choices:[]) so streaming responses carry token counts.
           # vLLM supports it; a non-conforming backend can opt out per-instance via
@@ -846,8 +827,6 @@ module Legion
               streaming_token_usage: true
             }.freeze
           end
-
-          private
 
           attr_reader :config
         end

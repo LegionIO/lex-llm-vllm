@@ -1,11 +1,5 @@
 # frozen_string_literal: true
 
-begin
-  require 'legion/extensions/actors/subscription'
-rescue LoadError => e
-  warn(e.message) if $VERBOSE
-end
-
 return unless defined?(Legion::Extensions::Actors::Subscription)
 
 require 'legion/extensions/llm/vllm'
@@ -42,13 +36,10 @@ module Legion
             end
 
             def enabled?
-              instances = Vllm.discover_instances
+              instances = Legion::Extensions::Llm::Vllm.discover_instances
               enabled = Legion::Extensions::Llm::Fleet::ProviderResponder.enabled_for?(instances)
               log.debug { "vLLM fleet worker enablement: enabled=#{enabled}, instance_count=#{instances.size}" }
               enabled
-            rescue StandardError => e
-              handle_exception(e, level: :warn, handled: true, operation: 'vllm.fleet_worker.enabled')
-              false
             end
           end
         end

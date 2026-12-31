@@ -6,7 +6,7 @@ require 'legion/extensions/llm/vllm/runners/discovery'
 RSpec.describe Legion::Extensions::Llm::Vllm do
   # V6: a provider is only executable with its OWN explicit endpoint —
   # the test provider carries one, as every production instance config does.
-  let(:provider) { described_class::Provider.new(vllm_api_base: 'http://localhost:8000') }
+  let(:provider) { Legion::Extensions::Llm::Vllm::Provider.new(vllm_api_base: 'http://localhost:8000') }
   let(:model) { 'meta-llama/Llama-3.1-8B-Instruct' }
 
   it 'exposes simple provider defaults' do
@@ -33,12 +33,12 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
   end
 
   it 'uses the shared OpenAI-compatible provider adapter' do
-    expect(described_class::Provider.ancestors).to include(Legion::Extensions::Llm::Provider::OpenAICompatible)
+    expect(Legion::Extensions::Llm::Vllm::Provider.ancestors).to include(Legion::Extensions::Llm::Provider::OpenAICompatible)
   end
 
   it 'uses Legion logging helpers for provider and root logging' do
     expect(described_class.singleton_class.ancestors).to include(Legion::Logging::Helper)
-    expect(described_class::Provider.ancestors).to include(Legion::Logging::Helper)
+    expect(Legion::Extensions::Llm::Vllm::Provider.ancestors).to include(Legion::Logging::Helper)
   end
 
   it 'exposes OpenAI-compatible base endpoint helpers' do
@@ -66,7 +66,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
   # canonical request renders a silent wire even on a config that sets
   # enable_thinking (the dial no longer exists; the key is inert).
   it 'renders no thinking kwargs for a silent canonical request regardless of config' do
-    configured = described_class::Provider.new(vllm_api_base: 'http://localhost:8000', enable_thinking: true)
+    configured = Legion::Extensions::Llm::Vllm::Provider.new(vllm_api_base: 'http://localhost:8000', enable_thinking: true)
     message = Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'hello')
 
     payload = configured.send(:render_payload, [message], tools: {}, params: nil, model: model, stream: false,
@@ -79,12 +79,12 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
   # through the base ensure_configured! contract; no localhost or
   # sibling-endpoint fallback exists.
   it 'raises at construction when the instance has no explicit endpoint' do
-    expect { described_class::Provider.new(tier: :local) }
+    expect { Legion::Extensions::Llm::Vllm::Provider.new(tier: :local) }
       .to raise_error(Legion::Extensions::Llm::ConfigurationError, /vllm_api_base/)
   end
 
   it 'uses an optional bearer token when configured' do
-    tokened = described_class::Provider.new(vllm_api_base: 'http://localhost:8000', vllm_api_key: 'token-abc123')
+    tokened = Legion::Extensions::Llm::Vllm::Provider.new(vllm_api_base: 'http://localhost:8000', vllm_api_key: 'token-abc123')
 
     expect(tokened.headers).to eq('Authorization' => 'Bearer token-abc123')
   end
@@ -119,7 +119,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
     )
     token = publisher.claim_instance(instance_id: 'default', callable: callable, probe_request_handle: coordinator)
     probe = publisher.readiness_probe_started(instance_id: 'default', publisher_token: token)
-    draft = described_class::Runners::Discovery.build_offering_draft(
+    draft = Legion::Extensions::Llm::Vllm::Runners::Discovery.build_offering_draft(
       instance_cfg: { name: 'default', tier: :local }, instance_key: key,
       model_id: 'meta-llama/Llama-3.1-8B-Instruct',
       model_data: { id: 'meta-llama/Llama-3.1-8B-Instruct', max_model_len: 131_072 }
@@ -160,7 +160,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
     )
     token = publisher.claim_instance(instance_id: 'default', callable: callable, probe_request_handle: coordinator)
     probe = publisher.readiness_probe_started(instance_id: 'default', publisher_token: token)
-    draft = described_class::Runners::Discovery.build_offering_draft(
+    draft = Legion::Extensions::Llm::Vllm::Runners::Discovery.build_offering_draft(
       instance_cfg: { name: 'default', tier: :local }, instance_key: key,
       model_id: 'meta-llama/Llama-3.1-8B-Instruct',
       model_data: { id: 'meta-llama/Llama-3.1-8B-Instruct', max_model_len: 131_072 }
@@ -198,6 +198,14 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
       Legion::Settings[:extensions][:llm] = original_llm
     end
 
+    it 'keeps returned default maps mutable without sharing constant or sibling state' do
+      stub_vllm_instances(primary: { endpoint: 'http://primary.test' }, secondary: { endpoint: 'http://secondary.test' })
+      instances = described_class.discover_instances
+      instances[:primary][:provider_capabilities][:streaming] = false
+      expect(instances[:secondary][:provider_capabilities][:streaming]).to be(true)
+      expect(described_class::DEFAULT_INSTANCE_TIER[:provider_capabilities][:streaming]).to be(true)
+    end
+
     it 'returns configured instances from extension settings' do
       stub_vllm_instances({ gpu_cluster: { vllm_api_base: 'http://gpu-node:8000' } })
       instances = described_class.discover_instances
@@ -208,19 +216,19 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
     end
 
     it 'normalizes base_url from settings to vllm_api_base' do
-      stub_vllm_instances({ apollo: { base_url: 'http://10.11.164.92:8000/v1' } })
+      stub_vllm_instances({ apollo: { base_url: 'http://192.0.2.10:8000/v1' } })
       instances = described_class.discover_instances
 
-      expect(instances[:apollo]).to include(vllm_api_base: 'http://10.11.164.92:8000',
+      expect(instances[:apollo]).to include(vllm_api_base: 'http://192.0.2.10:8000',
                                             tier: :direct)
       expect(instances[:apollo]).not_to have_key(:base_url)
     end
 
     it 'normalizes endpoint aliases from settings to vllm_api_base' do
-      stub_vllm_instances({ apollo: { endpoint: 'http://10.11.164.92:8000/v1' } })
+      stub_vllm_instances({ apollo: { endpoint: 'http://192.0.2.10:8000/v1' } })
       instances = described_class.discover_instances
 
-      expect(instances[:apollo]).to include(vllm_api_base: 'http://10.11.164.92:8000',
+      expect(instances[:apollo]).to include(vllm_api_base: 'http://192.0.2.10:8000',
                                             tier: :direct)
       expect(instances[:apollo]).not_to have_key(:endpoint)
     end
@@ -353,5 +361,52 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
   def management_urls
     [provider.health_url, provider.version_url, provider.reset_prefix_cache_url, provider.reset_mm_cache_url,
      provider.sleep_url, provider.wake_up_url]
+  end
+  describe 'owned method contracts' do
+    def owned_modules(namespace)
+      children = namespace.constants(false).filter_map do |name|
+        child = namespace.const_get(name, false)
+        next unless child.is_a?(Module) && child.name&.start_with?('Legion::Extensions::Llm::Vllm::')
+
+        child
+      end
+      [namespace, *children.flat_map { |child| owned_modules(child) }]
+    end
+
+    def owned_method?(method)
+      file = method.source_location&.first
+      file && File.expand_path(file).start_with?(File.expand_path('lib/legion/extensions/llm/vllm'))
+    end
+
+    it 'keeps repo-owned utilities public on their owners, with only Ruby initialization remaining private' do
+      owned_modules(described_class).each do |owner|
+        hidden = owner.private_instance_methods(false).reject { |name| name == :initialize }
+        hidden.select! { |name| owned_method?(owner.instance_method(name)) }
+        expect(hidden).to be_empty, "unexpected private methods on #{owner}: #{hidden}"
+      end
+    end
+
+    it 'accepts additional context on every repo-owned method with named keywords' do
+      owned_modules(described_class).each do |owner|
+        methods = owner.instance_methods(false) + owner.private_instance_methods(false)
+        callables = methods.map { |name| owner.instance_method(name) } + owner.singleton_methods(false).map { |name| owner.method(name) }
+        callables.select { |method| owned_method?(method) }.each do |method|
+          kinds = method.parameters.map(&:first)
+          next unless kinds.intersect?(%i[key keyreq])
+
+          expect(kinds).to include(:keyrest), "missing keyword catch-all on #{owner}##{method.name}"
+        end
+      end
+    end
+
+    it 'does not advertise discovery hooks or fleet payload observation as jobs' do
+      discovery = Legion::Extensions::Llm::Vllm::Runners::Discovery
+      fleet = Legion::Extensions::Llm::Vllm::Runners::FleetWorker
+      expect(discovery.public_instance_methods(false)).to be_empty
+      expect(discovery.methods(false)).to be_empty
+      expect(fleet.public_instance_methods(false)).to contain_exactly(:handle_fleet_request)
+      expect(fleet).not_to respond_to(:payload_field)
+      expect(discovery).to respond_to(:refresh, :build_offering_draft)
+    end
   end
 end

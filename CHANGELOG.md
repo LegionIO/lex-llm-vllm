@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.18] - 2026-12-31
+
+### Fixed
+- Keep discovery pipeline hooks and fleet payload observation on their helper owners without advertising implementation methods as jobs.
+- Preserve native positional contracts while accepting extra keyword context, and remove repo-owned private utility declarations.
+- Classify model-loading signals at the production Callable boundary, preserve programming errors, and parse JSON String chunks without losing nested wire keys.
+- Keep embedding-only capability facts consistent with the catalog type and the already unsupported chat operations.
+- Add native lifecycle diagnostics, honor String-keyed tool opt-outs, qualify framework references and restore duplicate-branch linting.
+
 ## [0.4.17] - 2026-12-31
 
 ### Fixed
