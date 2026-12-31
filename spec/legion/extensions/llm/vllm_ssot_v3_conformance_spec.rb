@@ -901,7 +901,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
     end
 
     # H3 (0.8.0 funnel): the dispatch boundary enforces
-    # Hash<name, Canonical::ToolDefinition> — raw Hash tools are the bypass
+    # Hash<name, Legion::Extensions::Llm::Canonical::ToolDefinition> — raw Hash tools are the bypass
     # class and no longer cross chat/stream_chat.
     let(:tool_set) do
       {
@@ -969,7 +969,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
     it 'completes a 2-message sync chat through the full provider path (render -> HTTP -> parse)' do
       # The Connection#post boundary is stubbed by the outer before block. If the
       # render path raised (hash input, unknown canonical members), the request
-      # never reached HTTP. B2: the sync parse returns Canonical::Response,
+      # never reached HTTP. B2: the sync parse returns Legion::Extensions::Llm::Canonical::Response,
       # asserted by type.
       result = nil
       expect do
@@ -1297,8 +1297,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
     end
 
     it 'renders JSON modes and names only unnamed schema envelopes on both callable paths' do
-      canonical = Legion::Extensions::Llm::Canonical
-      messages = [canonical::Message.build(role: :user, content: 'Choose a color.')]
+      messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'Choose a color.')]
       schema = { type: 'object', properties: { color: { type: 'string' } }, required: ['color'], additionalProperties: false }
       unnamed = { type: 'json_schema', json_schema: { schema: schema }.freeze }
       named = { type: 'json_schema', json_schema: { name: 'choice', strict: true, schema: schema } }
@@ -1316,7 +1315,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
 
       model = 'meta-llama/Llama-3.1-8B-Instruct'
       [object, named, unnamed].each do |format|
-        params = canonical::Params.build(response_format: format)
+        params = Legion::Extensions::Llm::Canonical::Params.build(response_format: format)
         callable.chat(messages, model: model, params: params)
         callable.stream_chat(messages, model: model, params: params) { |_chunk| nil }
       end
@@ -1328,18 +1327,17 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
     end
 
     it 'preserves rehydrated mixed media and image detail on sync and streaming wire requests' do
-      canonical = Legion::Extensions::Llm::Canonical
-      original = canonical::Message.build(
+      original = Legion::Extensions::Llm::Canonical::Message.build(
         role: :user,
         content: [
-          canonical::ContentBlock.text('compare these'),
-          canonical::ContentBlock.image(data: 'AAECAw==', media_type: 'image/png', detail: 'high'),
-          canonical::ContentBlock.text('with this URL'),
-          canonical::ContentBlock.image(data: 'https://example.test/image.png?size=2',
-                                        media_type: nil, source_type: :url, detail: 'low')
+          Legion::Extensions::Llm::Canonical::ContentBlock.text('compare these'),
+          Legion::Extensions::Llm::Canonical::ContentBlock.image(data: 'AAECAw==', media_type: 'image/png', detail: 'high'),
+          Legion::Extensions::Llm::Canonical::ContentBlock.text('with this URL'),
+          Legion::Extensions::Llm::Canonical::ContentBlock.image(data: 'https://example.test/image.png?size=2',
+                                                                 media_type: nil, source_type: :url, detail: 'low')
         ]
       )
-      messages = [canonical::Message.from_hash(Legion::JSON.load(Legion::JSON.dump(original.to_h)))]
+      messages = [Legion::Extensions::Llm::Canonical::Message.from_hash(Legion::JSON.load(Legion::JSON.dump(original.to_h)))]
       captured = []
       allow_any_instance_of(Legion::Extensions::Llm::Connection)
         .to receive(:post) do |_connection, path, payload, &block|

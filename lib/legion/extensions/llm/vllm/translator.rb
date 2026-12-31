@@ -53,7 +53,7 @@ module Legion
             content = msg.content
             return content if content.is_a?(String) && !content.empty?
             return format_content_blocks(content) if content.is_a?(Array)
-            return format_content_blocks([content]) if content.is_a?(Canonical::ContentBlock)
+            return format_content_blocks([content]) if content.is_a?(Legion::Extensions::Llm::Canonical::ContentBlock)
 
             nil
           end
@@ -64,7 +64,7 @@ module Legion
           end
 
           def coerce_content_block(block)
-            return format_content_block(block) if block.is_a?(Canonical::ContentBlock)
+            return format_content_block(block) if block.is_a?(Legion::Extensions::Llm::Canonical::ContentBlock)
 
             raise ArgumentError,
                   "vllm.translator: content block must be Canonical::ContentBlock, got #{block.class}"
@@ -112,7 +112,7 @@ module Legion
           end
 
           def coerce_tool_call_to_history(entry)
-            return entry if entry.is_a?(Canonical::ToolCall)
+            return entry if entry.is_a?(Legion::Extensions::Llm::Canonical::ToolCall)
 
             raise ArgumentError,
                   "vllm.translator: history tool call must be Canonical::ToolCall, got #{entry.class}"
@@ -146,7 +146,7 @@ module Legion
           end
 
           def coerce_tool_definition(tool)
-            return tool if tool.is_a?(Canonical::ToolDefinition)
+            return tool if tool.is_a?(Legion::Extensions::Llm::Canonical::ToolDefinition)
 
             raise ArgumentError,
                   "vllm.translator: tool must be Canonical::ToolDefinition, got #{tool.class}"
@@ -201,7 +201,7 @@ module Legion
           # ZERO-param request (max_tokens/temperature/seed all dropped)
           # is a contract error, not a render path.
           def map_params_to_wire(params, **)
-            unless params.is_a?(Canonical::Params)
+            unless params.is_a?(Legion::Extensions::Llm::Canonical::Params)
               raise ArgumentError,
                     "vllm.translator: params must be Canonical::Params, got #{params.class}"
             end
@@ -237,7 +237,7 @@ module Legion
           end
 
           def formatted_response_format?(params)
-            params.is_a?(Canonical::Params) && params.response_format
+            params.is_a?(Legion::Extensions::Llm::Canonical::Params) && params.response_format
           end
 
           def format_response_format_value(value)
@@ -283,7 +283,7 @@ module Legion
 
           def apply_thinking_config(payload, request, **)
             thinking = request.thinking
-            return unless thinking.is_a?(Canonical::Thinking::Config)
+            return unless thinking.is_a?(Legion::Extensions::Llm::Canonical::Thinking::Config)
 
             unless thinking.enabled
               payload[:chat_template_kwargs] = { enable_thinking: false }
@@ -341,7 +341,8 @@ module Legion
 
             # Search prose only when the whole answer was not JSON. Never
             # reinterpret a nested field after rejecting the outer object.
-            calls = try_parse_tool_calls_from_text(content, offered: offered)
+            calls = try_parse_tool_calls_from_text(content, offered: offered) if content.lstrip.start_with?('{', '[',
+                                                                                                            '"')
             return calls if calls
 
             json_match = content.match(/\{[^{}]*(?:tool|function|name|arguments)[^{}]*\}/m)
@@ -358,7 +359,11 @@ module Legion
             return [] if name.nil? || name.to_s.empty? || (offered && !offered.include?(name))
 
             [Legion::Extensions::Llm::Canonical::ToolCall.build(name: name.to_s, arguments: resolve_tool_args(parsed))]
-          rescue Legion::JSON::ParseError
+          rescue Legion::JSON::ParseError => e
+            handle_exception(
+              e.exception('vLLM text is not a complete JSON value'),
+              level: :warn, operation: 'vllm.translator.text_tool_parse'
+            )
             nil
           end
 
@@ -397,7 +402,8 @@ module Legion
           def build_canonical_thinking(extraction)
             return nil unless extraction.thinking || extraction.signature
 
-            Canonical::Thinking.build(content: extraction.thinking, signature: extraction.signature)
+            Legion::Extensions::Llm::Canonical::Thinking.build(content: extraction.thinking,
+                                                               signature: extraction.signature)
           end
 
           def resolve_tool_calls(extraction, message, request:)
@@ -420,9 +426,9 @@ module Legion
               function = call.fetch('function', {})
               name = function['name']
               id = call['id'] || name || call['index']
-              Canonical::ToolCall.build(
+              Legion::Extensions::Llm::Canonical::ToolCall.build(
                 id: id.to_s, name: name.to_s,
-                arguments: Responses::ToolArguments.parse!(function['arguments'])
+                arguments: Legion::Extensions::Llm::Responses::ToolArguments.parse!(function['arguments'])
               )
             end
           end
@@ -447,10 +453,10 @@ module Legion
           # stays the SSOT: from_hash({}) is the valid all-nil no-usage object
           # (never nil) for an absent wire usage.
           def canonical_usage(raw)
-            return Canonical::Usage.from_hash({}) if raw.nil? || raw.empty?
+            return Legion::Extensions::Llm::Canonical::Usage.from_hash({}) if raw.nil? || raw.empty?
 
             source = raw.transform_keys { |key| key.respond_to?(:to_sym) ? key.to_sym : key }
-            Canonical::Usage.build(
+            Legion::Extensions::Llm::Canonical::Usage.build(
               input_tokens: source[:input_tokens] || source[:prompt_tokens],
               output_tokens: source[:output_tokens] || source[:completion_tokens],
               cache_read_tokens: extract_nested_cached_tokens(raw),
@@ -476,10 +482,10 @@ module Legion
             choice = Array(wire['choices']).first || {}
             message = choice['message'] || {}
             thinking_meta = extract_thinking_metadata(message)
-            extraction = Responses::ThinkingExtractor.extract(
+            extraction = Legion::Extensions::Llm::Responses::ThinkingExtractor.extract(
               message['content'] || '', metadata: thinking_meta
             )
-            Canonical::Response.build(
+            Legion::Extensions::Llm::Canonical::Response.build(
               text: (extraction.content || '').to_s,
               thinking: build_canonical_thinking(extraction),
               tool_calls: resolve_tool_calls(extraction, message, request: request),
@@ -499,7 +505,7 @@ module Legion
 
           def build_thinking_delta_chunk(reasoning, content, request_id, stop_reason:, usage:)
             no_content = content.to_s.empty?
-            Canonical::Chunk.thinking_delta(
+            Legion::Extensions::Llm::Canonical::Chunk.thinking_delta(
               delta: reasoning, request_id: request_id,
               block_index: nil, item_id: nil,
               stop_reason: no_content ? stop_reason : nil,
@@ -508,7 +514,7 @@ module Legion
           end
 
           def build_done_chunk(data)
-            Canonical::Chunk.done(
+            Legion::Extensions::Llm::Canonical::Chunk.done(
               request_id: data['request_id'] || data['id'],
               usage: canonical_usage(data['usage']),
               stop_reason: nil
@@ -524,7 +530,7 @@ module Legion
           # fragment by symbol keys.
           def build_tool_call_delta_chunk(first_call, request_id, stop_reason: nil, usage: nil)
             function = first_call.fetch('function', {})
-            Canonical::Chunk.tool_call_delta(
+            Legion::Extensions::Llm::Canonical::Chunk.tool_call_delta(
               tool_call: {
                 id: first_call['id'],
                 name: function['name'],
@@ -538,7 +544,7 @@ module Legion
           end
 
           def parse_text_delta_with_thinking(content, request_id, data, stop_reason: nil, usage: nil)
-            Canonical::Chunk.text_delta(
+            Legion::Extensions::Llm::Canonical::Chunk.text_delta(
               delta: content, request_id: request_id, index: data['index'],
               stop_reason: stop_reason, usage: usage
             )
@@ -560,7 +566,7 @@ module Legion
           end
 
           def error_chunk_from_hash(data)
-            Canonical::Chunk.error_chunk(error: data['error'], request_id: data['id'])
+            Legion::Extensions::Llm::Canonical::Chunk.error_chunk(error: data['error'], request_id: data['id'])
           end
 
           def parse_openai_chunk(data)
@@ -581,7 +587,7 @@ module Legion
           end
 
           def done_from_finish(data, request_id, finish_reason)
-            Canonical::Chunk.done(
+            Legion::Extensions::Llm::Canonical::Chunk.done(
               request_id: request_id,
               usage: data['usage'] ? canonical_usage(data['usage']) : nil,
               stop_reason: map_stop_reason(finish_reason)
@@ -657,7 +663,7 @@ module Legion
           end
 
           def handle_canonical_chunk(data)
-            Canonical::Chunk.from_hash(data)
+            Legion::Extensions::Llm::Canonical::Chunk.from_hash(data)
           end
 
           # V9: an unknown finish_reason is a contract error, not a fact to
@@ -755,16 +761,16 @@ module Legion
         class Translator
           include Legion::Logging::Helper
           include Legion::Extensions::Llm::StopReasonMapping
-          include TranslatorMessageHelpers
-          include TranslatorToolCallHelpers
-          include TranslatorToolHelpers
-          include TranslatorParamHelpers
-          include TranslatorThinkingHelpers
-          include TranslatorToolCallParseHelpers
-          include TranslatorResponseHelpers
-          include TranslatorChunkBuilderHelpers
-          include TranslatorChunkHelpers
-          include TranslatorRenderHelpers
+          include Legion::Extensions::Llm::Vllm::TranslatorMessageHelpers
+          include Legion::Extensions::Llm::Vllm::TranslatorToolCallHelpers
+          include Legion::Extensions::Llm::Vllm::TranslatorToolHelpers
+          include Legion::Extensions::Llm::Vllm::TranslatorParamHelpers
+          include Legion::Extensions::Llm::Vllm::TranslatorThinkingHelpers
+          include Legion::Extensions::Llm::Vllm::TranslatorToolCallParseHelpers
+          include Legion::Extensions::Llm::Vllm::TranslatorResponseHelpers
+          include Legion::Extensions::Llm::Vllm::TranslatorChunkBuilderHelpers
+          include Legion::Extensions::Llm::Vllm::TranslatorChunkHelpers
+          include Legion::Extensions::Llm::Vllm::TranslatorRenderHelpers
 
           def self.sampler_budget?(instance:, model:, **)
             cascade = Legion::Extensions::Llm::SettingsCascade
@@ -773,7 +779,7 @@ module Legion
             cascade.lookup(dialect, :thinking_token_budget) == true
           end
 
-          def initialize(config: nil)
+          def initialize(config: nil, **)
             @config = config
           end
 
@@ -801,7 +807,7 @@ module Legion
               raise ArgumentError,
                     "vllm.parse_response: expected a Hash completion body, got #{wire.class}"
             end
-            return Canonical::Response.from_hash(wire) if canonical_response?(wire)
+            return Legion::Extensions::Llm::Canonical::Response.from_hash(wire) if canonical_response?(wire)
             raise ArgumentError, 'vllm.parse_response: completion body carries no choices' \
               unless wire['choices'].is_a?(Array)
 

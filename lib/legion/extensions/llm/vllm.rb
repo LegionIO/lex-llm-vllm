@@ -49,7 +49,7 @@ module Legion
         end
 
         def self.provider_class
-          Provider
+          Legion::Extensions::Llm::Vllm::Provider
         end
 
         def self.discover_instances
@@ -115,7 +115,7 @@ module Legion
           :direct
         end
 
-        Legion::Extensions::Llm::Configuration.register_provider_options(Provider.configuration_options)
+        Legion::Extensions::Llm::Configuration.register_provider_options(Legion::Extensions::Llm::Vllm::Provider.configuration_options)
       end
     end
   end

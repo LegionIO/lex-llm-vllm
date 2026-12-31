@@ -17,6 +17,8 @@ module Legion
           # Faraday errors are NOT rescued here so the coordinator's
           # normalize_dispatch_error can classify them.
           class Callable
+            include Legion::Logging::Helper
+
             # Keys the base Provider exposes as named kwargs for the completion
             # operations. Anything else the fleet passes is folded into the
             # payload `params` hash (temperature is a Canonical::Params member,
@@ -24,9 +26,8 @@ module Legion
             COMPLETION_NAMED_KEYS = %i[tools schema thinking tool_prefs headers].freeze
             EMBED_NAMED_KEYS = %i[dimensions headers].freeze
 
-            def initialize(instance_cfg:, logger:)
+            def initialize(instance_cfg:, **)
               @instance_cfg = instance_cfg
-              @logger = logger
               @disconnected = false
               @inference_calls = 0
             end
@@ -39,10 +40,10 @@ module Legion
               @disconnected
             end
 
-            def disconnect
+            def disconnect(**)
               @disconnected = true
               @provider&.disconnect
-              @logger.debug { '[vllm][callable] disconnected' }
+              log.debug { '[vllm][callable] disconnected' }
             end
 
             # ── Fleet dispatch operations ──────────────────────────────────────
@@ -115,6 +116,8 @@ module Legion
             # Split the fleet's **rest into the base Provider's named kwargs and a
             # payload params hash (any passed :params merged with unknown keys).
             def split_fleet_kwargs(rest, named_keys)
+              raise ArgumentError, 'unsupported execution option: submit_once' if rest.key?(:submit_once)
+
               named = rest.slice(*named_keys)
               extra = rest.reject { |key, _| named.key?(key) }
               params = (extra.delete(:params) || {}).to_h.merge(extra)

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.16] - 2026-12-31
+
+### Fixed
+- Reject the withdrawn `submit_once` execution option before it can enter model parameters; ordinary calls keep the shared connection's configured retries.
+- Preserve request-bound tool parsing and report malformed JSON candidates without logging their content.
+- Use native callable logging and preserve programming errors during model-detail lookup.
+- Align provider documentation and dependency verification with the released shared library.
+
 ## [0.4.14] - 2026-12-24
 
 ### Fixed

@@ -26,6 +26,34 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Helpers::Callable do
     end
   end
 
+  it 'rejects the withdrawn submission option before either completion path reaches HTTP' do
+    [true, false].each do |value|
+      expect { callable.chat(messages, model: 'sample', submit_once: value) }
+        .to raise_error(ArgumentError, /unsupported execution option: submit_once/)
+      expect { callable.stream_chat(messages, model: 'sample', submit_once: value) { |_chunk| nil } }
+        .to raise_error(ArgumentError, /unsupported execution option: submit_once/)
+    end
+    expect(wire).to be_empty
+
+    expect(callable.chat(messages, model: 'sample').text).to eq(text)
+    expect(wire.last).not_to have_key(:submit_once)
+  end
+
+  it 'reports malformed JSON candidates without logging their content' do
+    message['content'] = '{"name":"lookup","arguments":"private-example"'
+    translator = callable.send(:provider).translator
+    allow(translator).to receive(:handle_exception)
+
+    reply = callable.chat(messages, model: 'sample', tools: tools)
+    expect(translator).to have_received(:handle_exception) do |error, **context|
+      expect(error).to be_a(Legion::JSON::ParseError)
+      expect(error.message).not_to include('private-example')
+      expect(context).to include(level: :warn, operation: 'vllm.translator.text_tool_parse')
+    end
+    expect(reply.text).to eq(message['content'])
+    expect(reply.tool_calls).to be_empty
+  end
+
   it 'preserves literal data without tools, including a name in prose or malformed example arguments' do
     [text, '{"name":"rosemary"}', 'Example: {"name":"rosemary"}.', '{"name":"lookup","arguments":"invalid"}'].each_with_index do |content, index|
       message['content'] = content

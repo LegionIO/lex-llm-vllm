@@ -13,12 +13,12 @@ module Legion
         # Public methods for vLLM management/admin endpoints.
         # Included into Provider to keep the class body within length limits.
         module ProviderManagementMethods
-          def version
+          def version(**)
             log.info { "fetching version from #{api_base}#{version_url}" }
             connection.get(version_url).body
           end
 
-          def reset_prefix_cache(reset_running_requests: nil, reset_external: nil)
+          def reset_prefix_cache(reset_running_requests: nil, reset_external: nil, **)
             log.debug do
               "resetting vLLM prefix cache reset_running_requests=#{reset_running_requests.inspect} " \
                 "reset_external=#{reset_external.inspect}"
@@ -26,17 +26,17 @@ module Legion
             connection.post(with_query(reset_prefix_cache_url, reset_running_requests:, reset_external:), {}).body
           end
 
-          def reset_mm_cache
+          def reset_mm_cache(**)
             log.debug { 'resetting vLLM multimodal cache' }
             connection.post(reset_mm_cache_url, {}).body
           end
 
-          def sleep(level: 1)
+          def sleep(level: 1, **)
             log.debug { "putting vLLM worker to sleep level=#{level.inspect}" }
             connection.post(with_query(sleep_url, level:), {}).body
           end
 
-          def wake_up(tags: nil)
+          def wake_up(tags: nil, **)
             log.debug { "waking vLLM worker tags=#{Array(tags).inspect}" }
             query = Array(tags).map { |tag| ['tags', tag] }
             connection.post(with_query(wake_up_url, query), {}).body
@@ -54,7 +54,7 @@ module Legion
 
             ctx = entry['max_model_len']
             ctx ? { context_window: ctx } : nil
-          rescue StandardError => e
+          rescue Faraday::Error, Legion::Extensions::Llm::Error, Legion::JSON::ParseError, Timeout::Error => e
             handle_exception(e, level: :warn, handled: true, operation: 'vllm.fetch_model_detail',
                                 model: model_name)
             nil
@@ -81,7 +81,7 @@ module Legion
           private
 
           def build_canonical_request(messages:, tools:, tool_prefs:, model:, stream:, schema:, thinking:, params:)
-            Canonical::Request.build(
+            Legion::Extensions::Llm::Canonical::Request.build(
               messages: messages,
               system: extract_system_prompt(messages),
               tools: tools,
@@ -103,10 +103,10 @@ module Legion
           def canonical_params_with_schema(params, schema)
             return params unless schema
 
-            if params.is_a?(Canonical::Params)
+            if params.is_a?(Legion::Extensions::Llm::Canonical::Params)
               params.with(response_format: schema)
             else
-              Canonical::Params.from_hash((params || {}).to_h.merge(response_format: schema))
+              Legion::Extensions::Llm::Canonical::Params.from_hash((params || {}).to_h.merge(response_format: schema))
             end
           end
 
@@ -186,9 +186,9 @@ module Legion
         class Provider < Legion::Extensions::Llm::Provider
           include Legion::Extensions::Llm::Provider::OpenAICompatible
           include Legion::Logging::Helper
-          include ProviderManagementMethods
-          include ProviderCanonicalRequestBridge
-          include ProviderRenderParseHelpers
+          include Legion::Extensions::Llm::Vllm::ProviderManagementMethods
+          include Legion::Extensions::Llm::Vllm::ProviderCanonicalRequestBridge
+          include Legion::Extensions::Llm::Vllm::ProviderRenderParseHelpers
 
           class << self
             def slug = 'vllm'
@@ -243,7 +243,7 @@ module Legion
           def stream_usage_supported? = true
 
           def translator
-            @translator ||= Translator.new(config: config)
+            @translator ||= Legion::Extensions::Llm::Vllm::Translator.new(config: config)
           end
 
           # V6: the instance's OWN explicit endpoint only. The gem-template
@@ -275,9 +275,9 @@ module Legion
           def sleep_url = '/sleep'
           def wake_up_url = '/wake_up'
 
-          def health(live: false)
+          def health(live: false, **)
             log.info { "checking health live=#{live} at #{api_base}#{health_url}" }
-            super
+            super(live: live)
           end
         end
       end
