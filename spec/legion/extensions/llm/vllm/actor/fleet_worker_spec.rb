@@ -29,6 +29,11 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Actor::FleetWorker do
     expect(actor.use_runner?).to be(false)
   end
 
+  it 'preserves programming errors while evaluating fleet enablement' do
+    allow(Legion::Extensions::Llm::Vllm).to receive(:discover_instances).and_raise(NoMethodError, 'configuration defect')
+    expect { actor.enabled? }.to raise_error(NoMethodError, 'configuration defect')
+  end
+
   it 'is enabled only when at least one provider instance responds to fleet requests' do
     allow(Legion::Extensions::Llm::Vllm).to receive(:discover_instances)
       .and_return(local: { fleet: { respond_to_requests: true } })

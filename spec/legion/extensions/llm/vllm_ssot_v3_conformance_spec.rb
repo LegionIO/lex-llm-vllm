@@ -31,28 +31,10 @@ require 'legion/extensions/llm/vllm/runners/discovery'
 
 # Supporting helpers for the SSOT v3 conformance harness. Draft/evidence
 # building is DELEGATED to the production Runners::Discovery (see
-# VllmSsotHarness#build_offering_drafts) — only the error-body + identity
-# helpers that are specific to the spec remain here.
+# VllmSsotHarness#build_offering_drafts) — only the identity helpers that are
+# specific to the spec remain here.
 module VllmSsotEvidenceHelpers
-  private
-
-  def model_not_ready_signal?(error:)
-    body = error_response_body(error).downcase
-    body.include?('model not ready') || body.include?('model is still loading')
-  end
-
-  # Read the HTTP body off a dispatch error regardless of whether its response
-  # is a plain Hash, a Faraday::Response, or a Faraday::Env (the real shape).
-  def error_response_body(error)
-    return error.response_body.to_s if error.respond_to?(:response_body) && !error.response_body.nil?
-
-    response = error.response if error.respond_to?(:response)
-    return response.body.to_s if response.respond_to?(:body) && !response.body.nil?
-
-    response[:body].to_s if response.respond_to?(:[]) && !response[:body].nil?
-  end
-
-  def extract_host_port(base_url:)
+  def extract_host_port(base_url:, **)
     uri = URI.parse(base_url.to_s)
     "#{uri.host || 'localhost'}:#{uri.port}"
   end
@@ -68,12 +50,12 @@ class VllmSsotHarness
     {
       name: 'gpu-server-1',
       vllm_api_base: 'http://gpu-server-1.internal:8000',
-      tier: :local, vllm_api_key: nil, usage: { inference: true, embedding: false }
+      tier: :local, vllm_api_key: nil, usage: { inference: true, embedding: false }.freeze
     }.freeze,
     {
       name: 'gpu-server-2',
       vllm_api_base: 'http://gpu-server-2.internal:8001',
-      tier: :local, vllm_api_key: 'sk-test-key-alpha', usage: { inference: true, embedding: false }
+      tier: :local, vllm_api_key: 'sk-test-key-alpha', usage: { inference: true, embedding: false }.freeze
     }.freeze
   ].freeze
 
@@ -82,13 +64,13 @@ class VllmSsotHarness
 
   # Identity is the operator's CONFIG NAME — the key the router uses for
   # instances.<name> settings lookups.
-  def instance_id(instance_config:)
+  def instance_id(instance_config:, **)
     instance_config[:name].to_s
   end
 
   # The derived host:port(/ak:<digest>) string is the SECONDARY physical id
   # (dedup/diagnostics only) — it never participates in instance identity.
-  def physical_id(instance_config:)
+  def physical_id(instance_config:, **)
     base_url = instance_config[:vllm_api_base] || instance_config[:endpoint] || 'http://localhost:8000'
     host_port = extract_host_port(base_url: base_url.sub(%r{/v1/?\z}, ''))
     api_key = instance_config[:vllm_api_key] || instance_config.dig(:credentials, :api_key)
@@ -98,7 +80,7 @@ class VllmSsotHarness
     "#{host_port}/ak:#{::Digest::SHA256.hexdigest(api_key)[0, 6]}"
   end
 
-  def build_callable(instance_config:)
+  def build_callable(instance_config:, **)
     Legion::Extensions::Llm::Vllm::Helpers::Callable.new(instance_cfg: instance_config, logger: Logger.new(File::NULL))
   end
 
@@ -118,13 +100,13 @@ class VllmSsotHarness
   # Embedding-model variant of the draft builder: the production runner
   # decides operation evidence from the catalog `type`, so this is the
   # conformance path for the authoritative chat-exclusion check.
-  def build_embedding_offering_drafts(instance_config:, tier: :local)
+  def build_embedding_offering_drafts(instance_config:, tier: :local, **)
     model_id = 'BAAI/bge-large-en-v1.5'
     build_drafts(instance_config, tier: tier, model_id: model_id,
                                   model_data: { id: model_id, type: 'embedding', max_model_len: 512 })
   end
 
-  def build_drafts(instance_config, tier:, model_id:, model_data:)
+  def build_drafts(instance_config, tier:, model_id:, model_data:, **)
     cfg = instance_config.merge(tier: tier)
     instance_key = Legion::Extensions::Llm::Inventory::Identity::InstanceKey.new(
       provider_family: provider_family,
@@ -148,14 +130,13 @@ class VllmSsotHarness
     )
   end
 
-  def inference_call_count(callable:)
-    callable.respond_to?(:call_count) ? callable.call_count : 0
+  def inference_call_count(callable:, **)
+    callable.call_count
   end
 
-  def normalize_dispatch_error(error:)
+  def normalize_dispatch_error(error:, **)
     callable = build_callable(instance_config: instance_configs.first)
-    outcome = callable.normalize_dispatch_error(error: error)
-    apply_vllm_escalation(outcome: outcome, error: error)
+    callable.normalize_dispatch_error(error: error)
   end
 
   def instance_unavailable_error
@@ -176,26 +157,16 @@ class VllmSsotHarness
     )
   end
 
-  private
-
   # A Faraday error in the shape the adapter actually produces: the response is
   # a Faraday::Env (a Struct, NOT a Hash). The D8 regression was that the
   # callable gated body detection on `error.response.is_a?(Hash)`, which is
   # never true for a real Env — so these errors must not be plain-Hash fakes.
-  def server_error(status:, body:, message:)
+  def server_error(status:, body:, message:, **)
     env = Faraday::Env.new
     env[:status] = status
     env[:headers] = {}
     env[:body] = body
     Faraday::ServerError.new(message, env)
-  end
-
-  def apply_vllm_escalation(outcome:, error:)
-    if outcome.kind == :overloaded && model_not_ready_signal?(error: error)
-      return Legion::Extensions::Llm::Routing::ProviderOutcome.new(kind: :model_not_ready, reason: outcome.reason)
-    end
-
-    outcome
   end
 end
 
@@ -330,7 +301,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
   # ─── Two servers with same model = separate lanes ───────────────────────────
 
   describe 'two vLLM servers serving the same model' do
-    def bring_up_instance(config, tier: :local)
+    def bring_up_instance(config, tier: :local, **)
       publisher = Legion::Extensions::Llm::Inventory::Publisher.new(provider_family: :vllm)
       instance_id = ssot_harness.instance_id(instance_config: config)
       key = Legion::Extensions::Llm::Inventory::Identity::InstanceKey.new(
@@ -391,30 +362,25 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
   # ─── Embedding operation evidence ──────────────────────────────────────────
 
   describe 'embedding operation support detection' do
-    it 'does not advertise embed operation when usage.embedding is set but model type is not embedding' do
-      Time.now.freeze
-      # usage.embedding alone is not sufficient per the discovery evidence logic;
-      # model type must also be 'embedding'
+    it 'does not advertise embed for a chat model even when usage requests embedding' do
       config = ssot_harness.instance_configs[0].merge(usage: { embedding: true })
-      model_data = { id: 'meta-llama/Llama-3.1-8B-Instruct', type: 'chat' }
-
-      # The embedding_supported? method requires BOTH usage.embedding == true AND type == 'embedding'
-      embed_supported = config.dig(:usage, :embedding) == true && model_data[:type].to_s == 'embedding'
-      expect(embed_supported).to be(false)
+      model = { id: 'chat-model', type: 'chat' }
+      draft = ssot_harness.build_drafts(config, tier: :local, model_id: model[:id], model_data: model).first
+      expect(draft.operation_evidence[:embed]).to be_unsupported
     end
 
-    it 'advertises embed only when model type is embedding AND usage.embedding is true' do
+    it 'advertises an embedding model from its catalog type' do
       config = ssot_harness.instance_configs[0].merge(usage: { embedding: true })
-      model_data = { id: 'BAAI/bge-large-en-v1.5', type: 'embedding' }
-
-      embed_supported = config.dig(:usage, :embedding) == true && model_data[:type].to_s == 'embedding'
-      expect(embed_supported).to be(true)
+      model = { id: 'embedding-model', type: 'embedding' }
+      draft = ssot_harness.build_drafts(config, tier: :local, model_id: model[:id], model_data: model).first
+      expect(draft.operation_evidence[:embed]).to be_supported
     end
 
-    it 'advertises embed when model capabilities array includes embedding' do
-      model_data = { id: 'BAAI/bge-large-en-v1.5', capabilities: ['embedding'] }
-      has_cap = model_data[:capabilities].is_a?(Array) && model_data[:capabilities].include?('embedding')
-      expect(has_cap).to be(true)
+    it 'advertises embed when the real catalog capabilities include embedding' do
+      config = ssot_harness.instance_configs[0]
+      model = { id: 'embedding-model', capabilities: ['embedding'] }
+      draft = ssot_harness.build_drafts(config, tier: :local, model_id: model[:id], model_data: model).first
+      expect(draft.operation_evidence[:embed]).to be_supported
     end
   end
 
@@ -815,7 +781,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
   describe 'production Llm error shape (D17)' do
     let(:callable) { ssot_harness.build_callable(instance_config: ssot_harness.instance_configs[0]) }
 
-    def llm_error(klass, status:, body:, message:)
+    def llm_error(klass, status:, body:, message:, **)
       env = Faraday::Env.new
       env[:status] = status
       env[:headers] = {}
@@ -901,7 +867,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
     end
 
     # H3 (0.8.0 funnel): the dispatch boundary enforces
-    # Hash<name, Canonical::ToolDefinition> — raw Hash tools are the bypass
+    # Hash<name, Legion::Extensions::Llm::Canonical::ToolDefinition> — raw Hash tools are the bypass
     # class and no longer cross chat/stream_chat.
     let(:tool_set) do
       {
@@ -969,7 +935,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
     it 'completes a 2-message sync chat through the full provider path (render -> HTTP -> parse)' do
       # The Connection#post boundary is stubbed by the outer before block. If the
       # render path raised (hash input, unknown canonical members), the request
-      # never reached HTTP. B2: the sync parse returns Canonical::Response,
+      # never reached HTTP. B2: the sync parse returns Legion::Extensions::Llm::Canonical::Response,
       # asserted by type.
       result = nil
       expect do
@@ -1049,7 +1015,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
       { publisher: publisher, token: token, lane: lane, callable: callable }
     end
 
-    def claim_and_activate(publisher:, callable:)
+    def claim_and_activate(publisher:, callable:, **)
       coordinator = Legion::Extensions::Llm::Inventory::ProbeCoordinator.new(
         instance_key: key, enqueue: ->(**) { true }
       )
@@ -1127,7 +1093,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
       end.to raise_error(Legion::Extensions::Llm::Inventory::Errors::ExactOfferingMismatchError)
     end
 
-    it 'rejects a stale publisher token (instance re-claimed)' do
+    it 'preserves lane identity while replacing publisher and callable after a new claim' do
       ctx = activate_offering
 
       # Re-claim the instance (simulates restart)
@@ -1147,6 +1113,8 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
       # because identity is deterministic, but the callable is different
       new_lane = registry.snapshot.lanes_for(instance_key: key).first
       expect(new_lane.lane_id).to eq(ctx[:lane].lane_id)
+      expect(new_token.publisher_token_id).not_to eq(ctx[:token].publisher_token_id)
+      expect(new_lane.callable_handle).not_to equal(ctx[:lane].callable_handle)
     end
 
     it 'rejects an unavailable instance' do
@@ -1288,27 +1256,109 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
       expect(outcome.reason).to be_a(String)
     end
 
-    it 'truncates reason to 512 bytes' do
+    it 'retains a bounded class-name reason without retaining the error message' do
       long_message = 'x' * 1000
       error = RuntimeError.new(long_message)
       outcome = callable.normalize_dispatch_error(error: error)
-      # The callable truncates to 512, then ProviderOutcome may further validate
+      expect(outcome.reason).to eq('RuntimeError')
+      expect(outcome.reason).not_to include(long_message)
       expect(outcome.reason.length).to be <= 1024
     end
 
+    it 'normalizes public schema inputs without changing nested documents or canonical params on either callable path' do
+      messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'Choose a color.')]
+      document = {
+        type: 'object', properties: { name: { type: 'string' }, schema: { type: 'string' } },
+        required: %w[name schema], additionalProperties: false
+      }.freeze
+      named = { name: 'choice', strict: false, schema: document }.freeze
+      formats = [
+        [document, { type: 'json_schema', json_schema: { name: 'response', schema: document } }],
+        [named, { type: 'json_schema', json_schema: named }],
+        [{ type: 'json_schema', json_schema: { schema: document } }.freeze,
+         { type: 'json_schema', json_schema: { name: 'response', schema: document } }],
+        [{ type: 'json_schema', json_schema: named }.freeze, { type: 'json_schema', json_schema: named }],
+        [{ 'name' => 'choice', 'strict' => true, 'schema' => document }.freeze,
+         { type: 'json_schema', json_schema: { 'name' => 'choice', 'strict' => true, 'schema' => document } }],
+        [{ 'type' => 'json_schema', 'json_schema' => { 'schema' => document }.freeze }.freeze,
+         { type: 'json_schema', json_schema: { 'schema' => document, name: 'response' } }],
+        [{ type: 'json_object' }.freeze, { type: 'json_object' }],
+        [{ type: 'text' }.freeze, { type: 'text' }],
+        %w[json_object json_object]
+      ]
+      params = Legion::Extensions::Llm::Canonical::Params.build(temperature: 0.25, max_tokens: 64, response_format: { type: 'json_object' })
+      original_params = params.to_h
+      captured = []
+      allow_any_instance_of(Legion::Extensions::Llm::Connection)
+        .to receive(:post) do |_connection, path, payload, &block|
+          captured << [path, payload]
+          request = Struct.new(:options, :headers).new(Faraday::RequestOptions.new, {})
+          block&.call(request)
+          stream_sse_lines.each { |line| request.options.on_data.call(line, 0, nil) } if request.options.on_data
+          canned_completion_response(payload)
+        end
+
+      formats.each do |schema, expected|
+        [callable, Legion::Extensions::Llm::Vllm::Provider.new(ssot_harness.instance_configs[0])].each do |receiver|
+          sync = receiver.chat(messages, model: 'selected', params: params, schema: schema)
+          chunks = []
+          streamed = receiver.stream_chat(messages, model: 'selected', params: params, schema: schema) { |chunk| chunks << chunk }
+          expect(sync).to be_a(Legion::Extensions::Llm::Canonical::Response)
+          expect(streamed).to be_a(Legion::Extensions::Llm::Canonical::Response)
+          expect(chunks.last.type).to eq(:done)
+          expect(captured.last(2).map(&:first)).to eq(['/v1/chat/completions', '/v1/chat/completions'])
+          expect(captured.last(2).map { |_, payload| payload.slice(:model, :temperature, :max_tokens, :response_format) })
+            .to eq(Array.new(2) { { model: 'selected', temperature: 0.25, max_tokens: 64, response_format: expected } })
+          expect(captured.last(2).map { |_, payload| payload[:stream] }).to eq([false, true])
+        end
+      end
+      expect(params.to_h).to eq(original_params)
+      expect(document).not_to have_key(:name)
+      expect(named).to eq(name: 'choice', strict: false, schema: document)
+    end
+
+    it 'renders JSON modes and names only unnamed schema envelopes on both callable paths' do
+      messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'Choose a color.')]
+      schema = { type: 'object', properties: { color: { type: 'string' } }, required: ['color'], additionalProperties: false }
+      unnamed = { type: 'json_schema', json_schema: { schema: schema }.freeze }
+      named = { type: 'json_schema', json_schema: { name: 'choice', strict: true, schema: schema } }
+      object = { type: 'json_object' }
+      captured = []
+      allow_any_instance_of(Legion::Extensions::Llm::Connection)
+        .to receive(:post) do |_connection, path, payload, &block|
+          captured << [path, payload[:model], payload[:stream], payload[:response_format]]
+          request = Struct.new(:options, :headers).new(Faraday::RequestOptions.new, {})
+          block&.call(request)
+          on_data = request.options.on_data
+          stream_sse_lines.each { |line| on_data.call(line, 0, nil) } if on_data
+          canned_completion_response(payload)
+        end
+
+      model = 'meta-llama/Llama-3.1-8B-Instruct'
+      [object, named, unnamed].each do |format|
+        params = Legion::Extensions::Llm::Canonical::Params.build(response_format: format)
+        callable.chat(messages, model: model, params: params)
+        callable.stream_chat(messages, model: model, params: params) { |_chunk| nil }
+      end
+
+      expected = [object, named, { type: 'json_schema', json_schema: { name: 'response', schema: schema } }]
+      expect(captured).to eq(expected.product([false, true]).map do |format, stream|
+        ['/v1/chat/completions', model, stream, format]
+      end)
+    end
+
     it 'preserves rehydrated mixed media and image detail on sync and streaming wire requests' do
-      canonical = Legion::Extensions::Llm::Canonical
-      original = canonical::Message.build(
+      original = Legion::Extensions::Llm::Canonical::Message.build(
         role: :user,
         content: [
-          canonical::ContentBlock.text('compare these'),
-          canonical::ContentBlock.image(data: 'AAECAw==', media_type: 'image/png', detail: 'high'),
-          canonical::ContentBlock.text('with this URL'),
-          canonical::ContentBlock.image(data: 'https://example.test/image.png?size=2',
-                                        media_type: nil, source_type: :url, detail: 'low')
+          Legion::Extensions::Llm::Canonical::ContentBlock.text('compare these'),
+          Legion::Extensions::Llm::Canonical::ContentBlock.image(data: 'AAECAw==', media_type: 'image/png', detail: 'high'),
+          Legion::Extensions::Llm::Canonical::ContentBlock.text('with this URL'),
+          Legion::Extensions::Llm::Canonical::ContentBlock.image(data: 'https://example.test/image.png?size=2',
+                                                                 media_type: nil, source_type: :url, detail: 'low')
         ]
       )
-      messages = [canonical::Message.from_hash(Legion::JSON.load(Legion::JSON.dump(original.to_h)))]
+      messages = [Legion::Extensions::Llm::Canonical::Message.from_hash(Legion::JSON.load(Legion::JSON.dump(original.to_h)))]
       captured = []
       allow_any_instance_of(Legion::Extensions::Llm::Connection)
         .to receive(:post) do |_connection, path, payload, &block|

@@ -1,12 +1,11 @@
 # frozen_string_literal: true
 
-require_relative 'lib/legion/extensions/llm/vllm/version'
+require File.expand_path('lib/legion/extensions/llm/vllm/version', __dir__)
 
 Gem::Specification.new do |spec|
   spec.name          = 'lex-llm-vllm'
   spec.version       = Legion::Extensions::Llm::Vllm::VERSION
   spec.authors       = ['LegionIO']
-  spec.email         = ['matthewdiverson@gmail.com']
   spec.summary       = 'LegionIO LLM vLLM provider extension'
   spec.description   = 'vLLM provider integration for the LegionIO LLM routing framework.'
   spec.homepage      = 'https://github.com/LegionIO/lex-llm-vllm'

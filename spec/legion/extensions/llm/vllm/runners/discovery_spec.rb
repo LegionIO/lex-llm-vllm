@@ -118,28 +118,95 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
         expect(evidence.source).to eq(:provider_implementation)
       end
 
-      it 'is :unknown with instance-override source when the instance disables tools' do
-        evidence = cap(build({ tier: :direct, enable_tools: false }), :tools)
-        expect(evidence.status).to eq(:unknown)
-        expect(evidence.source).to eq(:instance_override)
-      end
-
-      it 'is :unknown with model-override source when the model entry disables tools' do
-        cfg = { tier: :direct, models: { 'gemma-4-31b-it': { enable_tools: false } } }
+      it 'keeps implementation support separate from operator tool controls' do
+        cfg = { tier: :direct, enable_tools: false, models: { 'gemma-4-31b-it': { enable_tools: false } } }
         evidence = cap(build(cfg), :tools)
-        expect(evidence.status).to eq(:unknown)
-        expect(evidence.source).to eq(:model_override)
-      end
-
-      it 'lets an explicit model-level enable override an instance-level disable' do
-        cfg = {
-          tier: :direct,
-          enable_tools: false,
-          models: { 'gemma-4-31b-it': { enable_tools: true } }
-        }
-        evidence = cap(build(cfg), :tools)
-        expect(evidence.status).to eq(:supported)
+        expect(evidence).to be_supported
         expect(evidence.source).to eq(:provider_implementation)
+      end
+    end
+
+    describe 'structured output evidence' do
+      let(:native) { model_data.merge(object: 'model', owned_by: 'vllm') }
+
+      it 'retains the original capability builder keywords for direct callers' do
+        evidence = runner.send(:build_capability_evidence, instance_cfg: {}, model_id: native[:id], embed_supported: false)
+
+        expect(evidence.fetch(:completion)).to be_supported
+        expect(evidence).not_to have_key(:structured_output)
+      end
+
+      it 'accepts a strict three-keyword override and leaves its frozen evidence intact' do
+        override = runner.dup
+        allow(override).to receive(:settings).and_return(settings_tree)
+        supplied = {}.freeze
+        override.define_singleton_method(:build_capability_evidence) do |instance_cfg:, model_id:, embed_supported:, **extra|
+          unless instance_cfg.empty? && model_id == 'gemma-4-31b-it' && !embed_supported && extra.empty?
+            raise 'unexpected arguments'
+          end
+
+          supplied
+        end
+
+        args = { instance_cfg: {}, instance_key: instance_key, model_id: native[:id], model_data: native }
+        expect(override.build_offering_draft(**args).capability_evidence.fetch(:structured_output)).to be_supported
+        expect(supplied).to be_empty
+
+        denied = Legion::Extensions::Llm::Inventory::CapabilityEvidence.new(
+          capability: :structured_output, status: :unsupported, source: :provider_catalog
+        )
+        supplied = { structured_output: denied }.freeze
+        expect(override.build_offering_draft(**args).capability_evidence.fetch(:structured_output)).to equal(denied)
+      end
+
+      it 'leaves unverified models unknown even with an operator opt-in' do
+        [model_data, native.except(:object), native.merge(owned_by: 'other'), native.merge(type: 'pooling')].each do |card|
+          expect(build_for({ enable_structured_output: true }, card).capability_evidence).not_to have_key(:structured_output)
+        end
+      end
+
+      it 'excludes embedding models and explicit catalog negatives even with an operator opt-in' do
+        cards = [
+          native.merge(type: 'embedding'), native.merge(capabilities: ['embedding']),
+          native.merge(structured_output: false), native.merge(capabilities: { structured_output: false })
+        ]
+        cards.each do |card|
+          expect(cap(build_for({ enable_structured_output: true }, card), :structured_output)).to be_unsupported
+        end
+      end
+
+      it 'preserves proven support independently of the native operator eligibility cascade' do
+        settings_tree[:enable_structured_output] = false
+        cfg = { enable_structured_output: false, usage: { inference: false },
+                models: { native[:id].to_sym => { enable_structured_output: false } } }
+        evidence = cap(build_for(cfg, native), :structured_output)
+        expect(evidence).to be_supported
+        expect(evidence.source).to eq(:provider_implementation)
+        expect(Legion::Extensions::Llm::SettingsCascade.resolve_value(
+                 provider_conf: settings_tree, instance_cfg: cfg, model: native[:id], key: :enable_structured_output
+               )).to be(false)
+      end
+    end
+
+    it 'retains String-keyed controls through the actual public native settings resolver' do
+      settings_tree[:instances] = {
+        primary: { 'models' => { 'gemma-4-31b-it' => { 'enable_tools' => false } }, 'enable_structured_output' => false }
+      }
+      %i[enable_tools enable_structured_output].each do |name|
+        expect(Legion::Extensions::Llm::SettingsCascade.resolve(
+                 provider_family: :vllm, instance: :primary, model: 'gemma-4-31b-it', key: name
+               )).to be(false)
+      end
+      evidence = cap(build({ 'models' => { 'gemma-4-31b-it' => { 'enable_tools' => false } } }), :tools)
+      expect(evidence).to be_supported
+      expect(evidence.source).to eq(:provider_implementation)
+    end
+
+    it 'publishes the known negative completion, streaming and tool facts for embedding-only models' do
+      draft = build_for({}, { id: 'embedding-only', type: 'embedding' })
+      %i[completion streaming tools].each do |name|
+        expect(cap(draft, name)).to be_unsupported
+        expect(cap(draft, name).source).to eq(:provider_implementation)
       end
     end
 
@@ -230,6 +297,238 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
     end
   end
 
+  describe 'structured output publication' do
+    let(:raw_instances) { { primary: { vllm_api_base: 'http://example.test', tier: :local } } }
+
+    it 'keeps proven catalog support stable while native inference controls remain distinct on refresh' do
+      card = { id: 'sample', object: 'model', owned_by: 'vllm', max_model_len: 8192 }
+      allow(runner).to receive(:fetch_raw_models).and_return([card])
+      evidence = lambda do |usage|
+        raw_instances[:primary][:usage] = usage
+        runner.refresh
+        registry.snapshot.lanes_for(instance_key: key(:primary)).fetch(0).capability_evidence[:structured_output]
+      end
+
+      expect(evidence.call({})).to be_supported
+      [{ 'inference' => false }, { inference: false }, false, [], { inference: {} }].each do |usage|
+        expect(evidence.call(usage)).to be_supported
+        expect(evidence.call({ 'inference' => true })).to be_supported
+      end
+    end
+
+    it 'publishes native card evidence through /v1/models and replaces it when the catalog changes' do
+      card = { id: 'sample', object: 'model', owned_by: 'vllm', max_model_len: 8192, permission: [{ allow_sampling: true }] }
+      response = Struct.new(:status, :body).new(200, Legion::JSON.dump({ object: 'list', data: [card] }))
+      connection = instance_double(Faraday::Connection)
+      allow(connection).to receive(:get).with('/v1/models').and_return(response)
+      allow(runner).to receive(:build_connection).and_return(connection)
+      allow(runner).to receive(:fetch_raw_models).and_call_original
+
+      runner.refresh
+      previous = registry.snapshot.lanes_for(instance_key: key(:primary)).fetch(0)
+      expect(previous.operation).to eq(:chat)
+      expect(previous.capability_evidence.fetch(:structured_output)).to be_supported
+      expect(previous.capability_evidence.fetch(:structured_output).source).to eq(:provider_implementation)
+
+      response.body = Legion::JSON.dump({ object: 'list', data: [card.merge(structured_output: false)] })
+      runner.refresh
+      current = registry.snapshot.lanes_for(instance_key: key(:primary)).fetch(0)
+      expect(current.lane_id).to eq(previous.lane_id)
+      expect(current.capability_evidence.fetch(:structured_output)).to be_unsupported
+      expect(current.capability_evidence.fetch(:structured_output).source).to eq(:provider_catalog)
+      expect(previous.capability_evidence.fetch(:structured_output)).to be_supported
+    end
+  end
+
+  it 'keeps physical binding public to the pipeline and outside registered runner operations' do
+    expect(runner).to respond_to(:derive_physical_id)
+    expect(runner.public_instance_methods(false)).to be_empty
+    expect(runner).to respond_to(:catalog_base_url, :auth_token, :build_callable, :build_offering_draft, :refresh)
+    expect(runner.methods(false)).not_to include(:derive_physical_id)
+  end
+
+  describe 'native publication preserves chat facts and separates missing and denied evidence' do
+    let(:models) do
+      [
+        { id: 'chat-card', type: 'chat', object: 'model', owned_by: 'vllm', max_model_len: 8192 },
+        { id: 'generic-card', type: 'chat', object: 'model', owned_by: 'generic', max_model_len: 8192 },
+        { id: 'denied-card', type: 'chat', object: 'model', owned_by: 'vllm', structured_output: false, max_model_len: 8192 },
+        { id: 'embedding-card', type: 'embedding', object: 'model', owned_by: 'vllm', max_model_len: 512 }
+      ]
+    end
+
+    it 'publishes validated available native lanes without weakening non-embedding catalog eligibility' do
+      runner.refresh
+      snapshot = registry.snapshot
+      expect(snapshot.instance(instance_key: key(:apollo)).availability.state).to eq(:available)
+      lanes = snapshot.lanes_for(instance_key: key(:apollo))
+      chat = lanes.find { |lane| lane.model == 'chat-card' && lane.operation == :chat }
+      expect(chat).not_to be_nil
+      draft = runner.build_offering_draft(instance_cfg: raw_instances[:apollo], instance_key: key(:apollo),
+                                          model_id: 'chat-card', model_data: models.first)
+      expect(draft.operation_evidence.fetch(:stream_chat)).to be_supported
+      %i[completion streaming tools structured_output].each do |capability|
+        expect(chat.capability_evidence.fetch(capability)).to be_supported
+      end
+      generic = lanes.find { |lane| lane.model == 'generic-card' && lane.operation == :chat }
+      denied = lanes.find { |lane| lane.model == 'denied-card' && lane.operation == :chat }
+      expect(generic.capability_evidence).not_to have_key(:structured_output)
+      expect(denied.capability_evidence.fetch(:structured_output)).to be_unsupported
+      embedding = lanes.find { |lane| lane.model == 'embedding-card' && lane.operation == :embed }
+      expect(embedding).not_to be_nil
+      %i[completion streaming tools structured_output].each do |capability|
+        expect(embedding.capability_evidence.fetch(capability)).to be_unsupported
+      end
+      expect(lanes.any? { |lane| lane.model == 'embedding-card' && lane.operation == :chat }).to be(false)
+    end
+  end
+
+  describe 'native thinking budget binding' do
+    let(:claims) { [] }
+    let(:budget_wires) { [] }
+
+    before do
+      allow(runner.publisher).to receive(:claim_instance).and_wrap_original do |original, **options|
+        original.call(**options).tap { |token| claims << token }
+      end
+      allow_any_instance_of(Legion::Extensions::Llm::Connection).to receive(:post) do |_connection, _path, payload, &configure|
+        budget_wires << payload
+        configure&.call(Struct.new(:headers).new({}))
+        Struct.new(:body).new({
+                                'model' => payload[:model],
+                                'choices' => [{ 'message' => { 'content' => 'configured' }, 'finish_reason' => 'stop' }]
+                              })
+      end
+    end
+    let(:models) { [{ id: 'sample', max_model_len: 8192 }] }
+    let(:raw_instances) { { primary: { endpoint: 'http://fixture.invalid:8000', models: { 'sample' => dialect(false) } } } }
+    let(:request) do
+      Legion::Extensions::Llm::Canonical::Request.build(
+        messages: [], metadata: { model: 'sample' },
+        thinking: Legion::Extensions::Llm::Canonical::Thinking::Config.build(enabled: true, budget: 1024)
+      )
+    end
+
+    def dialect(value)
+      { provider_capabilities: { thinking_token_budget: value } }
+    end
+
+    def chat
+      registry.snapshot.lanes_for(instance_key: key(:primary)).find { |lane| lane.operation == :chat }
+    end
+
+    def handle
+      chat.callable_handle
+    end
+
+    def verify_budget(lease, native)
+      result = lease.callable.chat(request.messages, model: 'sample', thinking: request.thinking, params: request.params)
+      expect(result).to be_a(Legion::Extensions::Llm::Canonical::Response)
+      payload = budget_wires.last
+      fields = [payload[:thinking_token_budget], payload.dig(:chat_template_kwargs, :thinking_budget)]
+      expect(fields).to eq(native ? [1024, nil] : [nil, 1024])
+    end
+
+    def change_binding(enabled)
+      previous = handle
+      previous_token = claims.last
+      first = previous.acquire
+      waiting = previous.acquire
+      verify_budget(first, !enabled)
+      yield
+      verify_budget(first, !enabled)
+      runner.refresh
+      expect(handle).to equal(previous)
+      verify_budget(first, !enabled)
+      runner.remove_all_instances
+      expect(registry.snapshot.instance(instance_key: key(:primary))).to be_nil
+      expect(previous.state).to eq(:retiring)
+      runner.refresh
+      expect(registry.snapshot.instance(instance_key: key(:primary)).availability.state).to eq(:available)
+      expect(handle).not_to equal(previous)
+      expect(claims.last.publisher_token_id).not_to eq(previous_token.publisher_token_id)
+      expect { previous.acquire }.to raise_error(Legion::Extensions::Llm::Inventory::Errors::StaleCallableError)
+      current = handle.acquire
+      verify_budget(current, enabled)
+      first.release
+      expect(waiting.callable).not_to be_disconnected
+      verify_budget(waiting, !enabled)
+      waiting.release
+      expect(previous.state).to eq(:disposed)
+      expect(waiting.callable).to be_disconnected
+      expect(current.callable).not_to be_disconnected
+    ensure
+      [first, waiting, current].compact.each { |lease| lease.release unless lease.released? }
+    end
+
+    it 'captures replaced configuration through native remove and reclaim without changing physical identity' do
+      runner.refresh
+      initial = chat.instance_key
+      [true, false].each do |enabled|
+        change_binding(enabled) do
+          raw_instances[:primary] = raw_instances[:primary].merge(models: { 'sample' => dialect(enabled) })
+        end
+        expect(chat.instance_key).to eq(initial)
+      end
+      expect(chat.instance_key.physical_id).to eq(initial.physical_id)
+    end
+
+    it 'keeps old leases admitted while native remove and reclaim captures in-place changes' do
+      runner.refresh
+      initial = chat.instance_key
+      [true, false].each do |enabled|
+        change_binding(enabled) do
+          raw_instances[:primary][:models]['sample'][:provider_capabilities][:thinking_token_budget] = enabled
+        end
+        expect(chat.instance_key).to eq(initial)
+      end
+      expect(chat.instance_key.physical_id).to eq(initial.physical_id)
+    end
+
+    it 'captures model settings before catalog access and updates them only on native reclaim' do
+      capabilities = raw_instances[:primary][:models]['sample'][:provider_capabilities]
+      allow(runner).to receive(:fetch_raw_models) do
+        capabilities[:thinking_token_budget] = true
+        models
+      end
+      runner.refresh
+      original = handle.acquire
+      verify_budget(original, false)
+      runner.remove_all_instances
+      runner.refresh
+      current = handle.acquire
+      verify_budget(current, true)
+      expect(current.callable).not_to equal(original.callable)
+    ensure
+      original&.release
+      current&.release
+    end
+
+    it 'keeps the handle across unrelated changes, key types, and model ordering without mutating settings' do
+      instance = raw_instances[:primary]
+      instance[:models] = { 'sample' => dialect(true), alternate: dialect(true) }
+      runner.refresh
+      previous = handle
+      instance[:models] = { 'alternate' => dialect(true), sample: { 'provider_capabilities' => { 'thinking_token_budget' => true } } }
+      instance[:models][:sample][:enable_tools] = false
+      expected = Legion::Extensions::Llm::Utils.deep_dup(instance[:models])
+      runner.refresh
+      expect(handle).to equal(previous)
+      expect(instance[:models]).to eq(expected)
+      expect(instance[:models][:sample]['provider_capabilities']).not_to be_frozen
+    end
+
+    it 'keeps physical identity independent of configured thinking policy' do
+      base = { vllm_api_base: 'http://helios:8001', vllm_api_key: 'sk-helios' }
+      [nil, {}, { sample: dialect(false) }, { sample: dialect('true') }, { sample: dialect(true) },
+       { alternate: dialect(true) }].each do |entry|
+        expect(runner.derive_physical_id(instance_cfg: base.merge(models: entry))).to eq(helios_physical_id)
+      end
+      expect(runner.method(:derive_physical_id).owner).to eq(Legion::Extensions::Llm::Discovery::Pipeline)
+    end
+
+  end
+
   # ── catalog_base_url / auth_token overrides, through derive_physical_id ────
   # instance_id is the operator's config NAME; physical_id is the derived
   # host:port(/ak:<digest>) (secondary, dedup/diagnostics only).
@@ -294,7 +593,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
       allow(runner).to receive(:fetch_raw_models).and_raise(Faraday::ConnectionFailed, 'connection refused')
 
       expect { runner.build_offerings(instance_cfg: cfg, instance_key: key(:apollo)) }
-        .to raise_error(runner::CatalogFetchFailure, /Faraday::ConnectionFailed/)
+        .to raise_error(Legion::Extensions::Llm::Vllm::Runners::Discovery::CatalogFetchFailure, /Faraday::ConnectionFailed/)
     end
 
     it 'raises CatalogFetchFailure for a non-2xx catalog response' do
@@ -306,7 +605,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
       allow(runner).to receive(:build_connection).and_return(conn)
 
       expect { runner.fetch_raw_models(instance_cfg: cfg) }
-        .to raise_error(runner::CatalogFetchFailure, /HTTP 500/)
+        .to raise_error(Legion::Extensions::Llm::Vllm::Runners::Discovery::CatalogFetchFailure, /HTTP 500/)
     end
 
     it 'keeps a published snapshot when the catalog fetch fails on an active instance' do

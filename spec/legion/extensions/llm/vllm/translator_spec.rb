@@ -1,13 +1,14 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'open3'
+require 'rbconfig'
+require_relative '../../../../../../support/vllm_wire_fixtures'
 
 RSpec.describe Legion::Extensions::Llm::Vllm::Translator do
   subject(:translator) { described_class.new }
 
-  let(:canonical) { Legion::Extensions::Llm::Canonical }
-
-  it_behaves_like 'a canonical provider translator', described_class
+  it_behaves_like 'a canonical provider translator', described_class, wire_fixtures: VllmWireFixtures.cases
 
   describe '#capabilities' do
     it 'declares provider as vllm' do
@@ -36,31 +37,31 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Translator do
     # §9: the executor selects an exact model before render_request is called; specs
     # must mirror that invariant so the translator's ArgumentError guard is never
     # tripped by missing test data.
-    def fixture_with_model(name, model: 'gemma-3-27b')
+    def fixture_with_model(name, model: 'gemma-3-27b', **)
       base = Canonical::Conformance.fixture_symbolized(name)
       base.merge(metadata: { model: model })
     end
 
     it 'includes model from metadata' do
-      req = canonical::Request.build(messages: [], metadata: { model: 'my-vllm-model' })
+      req = Legion::Extensions::Llm::Canonical::Request.build(messages: [], metadata: { model: 'my-vllm-model' })
       expect(translator.render_request(req)[:model]).to eq('my-vllm-model')
     end
 
     it 'renders system prompt as first system message' do
-      req = canonical::Request.from_hash(fixture_with_model('canonical_system_prompt_request'))
+      req = Legion::Extensions::Llm::Canonical::Request.from_hash(fixture_with_model('canonical_system_prompt_request'))
       wire = translator.render_request(req)
       expect(wire[:messages].first[:role]).to eq('system')
     end
 
     it 'renders tools in OpenAI function format' do
-      req = canonical::Request.from_hash(fixture_with_model('canonical_tools_request'))
+      req = Legion::Extensions::Llm::Canonical::Request.from_hash(fixture_with_model('canonical_tools_request'))
       wire = translator.render_request(req)
       expect(wire[:tools]).to be_an(Array)
       expect(wire[:tools].first[:function][:name]).to eq('get_weather')
     end
 
     it 'maps G18 params to wire format' do
-      req = canonical::Request.from_hash(fixture_with_model('canonical_params_mapping_request'))
+      req = Legion::Extensions::Llm::Canonical::Request.from_hash(fixture_with_model('canonical_params_mapping_request'))
       wire = translator.render_request(req)
 
       expect(wire[:max_tokens]).to eq(2048)
@@ -74,52 +75,102 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Translator do
     # translator (no config dial) renders thinking for a request that asks
     # for it, carrying the resolved budget via the chat template.
     it 'renders thinking from the canonical request via chat_template_kwargs' do
-      req = canonical::Request.from_hash(fixture_with_model('canonical_thinking_request'))
+      req = Legion::Extensions::Llm::Canonical::Request.from_hash(fixture_with_model('canonical_thinking_request'))
       expect(translator.render_request(req)[:chat_template_kwargs]).to eq(enable_thinking: true, thinking_budget: 4096)
     end
 
     # V2: a silent canonical request renders a silent wire — the per-instance
     # config dial no longer forks identical requests across instances.
     it 'renders no thinking kwargs when the canonical request is silent' do
-      req = canonical::Request.build(messages: [], metadata: { model: 'm' })
+      req = Legion::Extensions::Llm::Canonical::Request.build(messages: [], metadata: { model: 'm' })
       expect(translator.render_request(req)).not_to have_key(:chat_template_kwargs)
     end
 
     # New superset: enabled:false is an explicit OFF (forces a default-ON model off).
     it 'renders enable_thinking:false when thinking is explicitly disabled' do
-      req = canonical::Request.build(messages: [], metadata: { model: 'm' },
-                                     thinking: canonical::Thinking::Config.build(enabled: false))
+      req = Legion::Extensions::Llm::Canonical::Request.build(messages: [], metadata: { model: 'm' },
+                                                              thinking: Legion::Extensions::Llm::Canonical::Thinking::Config.build(enabled: false))
       expect(translator.render_request(req)[:chat_template_kwargs]).to eq(enable_thinking: false)
     end
 
     # Cross-axis: an effort-only client still yields a budget for the vLLM wire
     # via resolved_budget — never dropped, no params dual-home.
     it 'derives thinking_budget from an effort-only config via resolved_budget' do
-      req = canonical::Request.build(messages: [], metadata: { model: 'm' },
-                                     thinking: canonical::Thinking::Config.build(effort: 'high'))
+      req = Legion::Extensions::Llm::Canonical::Request.build(messages: [], metadata: { model: 'm' },
+                                                              thinking: Legion::Extensions::Llm::Canonical::Thinking::Config.build(effort: 'high'))
       expect(translator.render_request(req)[:chat_template_kwargs]).to eq(enable_thinking: true, thinking_budget: 16_384)
+    end
+
+    it 'renders positive budgets when loaded standalone, with or without caller configuration' do
+      script = <<~RUBY
+        require 'legion/extensions/llm/vllm/translator'
+
+        request = Legion::Extensions::Llm::Canonical::Request.build(
+          messages: [], metadata: { model: 'selected' },
+          thinking: Legion::Extensions::Llm::Canonical::Thinking::Config.build(budget: 1024),
+          params: Legion::Extensions::Llm::Canonical::Params.build(max_tokens: 16_384)
+        )
+        models = { selected: { provider_capabilities: { thinking_token_budget: true } } }
+        configs = [nil, Object.new, {}, { models: models }, Struct.new(:models).new(models)]
+        results = configs.map do |config|
+          translator = Legion::Extensions::Llm::Vllm::Translator.new(config: config)
+          translator.render_request(request).slice(:max_tokens, :chat_template_kwargs, :thinking_token_budget)
+        end
+        puts Legion::JSON.dump(results)
+      RUBY
+      stdout, stderr, status = Open3.capture3(RbConfig.ruby, '-Ilib', '-rbundler/setup', '-e', script)
+      expect(status).to be_success, stderr
+      legacy = { max_tokens: 16_384, chat_template_kwargs: { enable_thinking: true, thinking_budget: 1024 } }
+      native = { max_tokens: 16_384, chat_template_kwargs: { enable_thinking: true }, thinking_token_budget: 1024 }
+      expect(Legion::JSON.load(stdout)).to eq([legacy, legacy, legacy, native, native])
+    end
+
+    it 'uses the native sampler only for the selected model on the verified instance' do
+      models = { 'verified' => { 'provider_capabilities' => { 'thinking_token_budget' => true } } }
+      provider = Legion::Extensions::Llm::Vllm::Provider.new(vllm_api_base: 'http://fixture.invalid', models: models)
+      request = Legion::Extensions::Llm::Canonical::Request.from_hash(fixture_with_model('canonical_thinking_request', model: 'verified'))
+      wire = provider.translator.render_request(request)
+      expect(wire[:chat_template_kwargs]).to eq(enable_thinking: true)
+      expect(wire[:thinking_token_budget]).to eq(4096)
+      expect(wire[:max_tokens]).to eq(request.params&.max_tokens)
+      other = request.with(metadata: { model: 'other' })
+      expect(provider.translator.render_request(other)[:chat_template_kwargs]).to eq(enable_thinking: true, thinking_budget: 4096)
+      expect(provider.translator.render_request(other)).not_to have_key(:thinking_token_budget)
+    end
+
+    it 'keeps enabled, disabled and absent thinking distinct when the sampler is available' do
+      renderer = described_class.new(config: { models: { verified: { provider_capabilities: { thinking_token_budget: true } } } })
+      request = Legion::Extensions::Llm::Canonical::Request.build(messages: [], stream: true, metadata: { model: 'verified' })
+      expect(renderer.render_request(request).keys & %i[thinking_token_budget chat_template_kwargs]).to be_empty
+      disabled = request.with(thinking: Legion::Extensions::Llm::Canonical::Thinking::Config.build(enabled: false, budget: 1024))
+      expect(renderer.render_request(disabled)[:chat_template_kwargs]).to eq(enable_thinking: false)
+      expect(renderer.render_request(disabled)).not_to have_key(:thinking_token_budget)
+      enabled = request.with(thinking: Legion::Extensions::Llm::Canonical::Thinking::Config.build(enabled: true))
+      expect(renderer.render_request(enabled)).not_to have_key(:thinking_token_budget)
+      effort = request.with(thinking: Legion::Extensions::Llm::Canonical::Thinking::Config.build(effort: 'low'))
+      expect(renderer.render_request(effort)[:thinking_token_budget]).to eq(1024)
     end
 
     it 'renders tool_choice as named function for explicit choice' do
       fixture = fixture_with_model('canonical_tools_request').merge('tool_choice' => { name: 'get_weather' })
-      req = canonical::Request.from_hash(fixture)
+      req = Legion::Extensions::Llm::Canonical::Request.from_hash(fixture)
       wire = translator.render_request(req)
       expect(wire[:tool_choice]).to eq(type: 'function', function: { name: 'get_weather' })
     end
 
     it 'requests streaming token usage via stream_options.include_usage when streaming' do
-      req = canonical::Request.build(messages: [], stream: true, metadata: { model: 'm' })
+      req = Legion::Extensions::Llm::Canonical::Request.build(messages: [], stream: true, metadata: { model: 'm' })
       expect(translator.render_request(req)[:stream_options]).to eq(include_usage: true)
     end
 
     it 'omits stream_options for non-streaming requests' do
-      req = canonical::Request.build(messages: [], stream: false, metadata: { model: 'm' })
+      req = Legion::Extensions::Llm::Canonical::Request.build(messages: [], stream: false, metadata: { model: 'm' })
       expect(translator.render_request(req)).not_to have_key(:stream_options)
     end
 
     it 'lets a non-conforming backend opt out via config[:stream_token_usage] = false' do
       opted_out = described_class.new(config: { stream_token_usage: false })
-      req = canonical::Request.build(messages: [], stream: true, metadata: { model: 'm' })
+      req = Legion::Extensions::Llm::Canonical::Request.build(messages: [], stream: true, metadata: { model: 'm' })
       expect(opted_out.render_request(req)).not_to have_key(:stream_options)
     end
   end
@@ -133,7 +184,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Translator do
           'model' => 'vllm-test'
         }
         result = translator.parse_response(wire)
-        expect(result).to be_a(canonical::Response)
+        expect(result).to be_a(Legion::Extensions::Llm::Canonical::Response)
         expect(result.text).to eq('I am fine today')
         expect(result.stop_reason).to eq(:end_turn)
       end
@@ -161,10 +212,10 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Translator do
     end
 
     # V1: the parse side of thinking was untested — the strict factory
-    # (Canonical::Thinking.build) must construct valid data for the
+    # (Legion::Extensions::Llm::Canonical::Thinking.build) must construct valid data for the
     # Qwen-style reasoning wire, with or without a signature.
     context 'with reasoning_content metadata (Qwen-style thinking wire)' do
-      it 'builds a Canonical::Thinking with content and nil signature' do
+      it 'builds a Legion::Extensions::Llm::Canonical::Thinking with content and nil signature' do
         wire = {
           'choices' => [{
             'message' => { 'content' => 'The answer is 42.', 'reasoning_content' => 'Let me work it out.' },
@@ -176,12 +227,12 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Translator do
         result = translator.parse_response(wire)
 
         expect(result.text).to eq('The answer is 42.')
-        expect(result.thinking).to be_a(canonical::Thinking)
+        expect(result.thinking).to be_a(Legion::Extensions::Llm::Canonical::Thinking)
         expect(result.thinking.content).to eq('Let me work it out.')
         expect(result.thinking.signature).to be_nil
       end
 
-      it 'builds a Canonical::Thinking carrying the wire signature' do
+      it 'builds a Legion::Extensions::Llm::Canonical::Thinking carrying the wire signature' do
         wire = {
           'choices' => [{
             'message' => {
@@ -314,9 +365,9 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Translator do
       expect(translator.parse_response(wire).stop_reason).to eq(:error)
     end
 
-    it 'raises on an unmapped finish_reason' do
-      wire = { 'choices' => [{ 'message' => { 'content' => '' }, 'finish_reason' => 'safety_stop' }] }
-      expect { translator.parse_response(wire) }.to raise_error(ArgumentError, /unmapped finish_reason/)
+    it 'preserves the shared unknown stop state without inventing a successful stop reason' do
+      wire = { 'choices' => [{ 'message' => { 'content' => '' }, 'finish_reason' => 'new-provider-state' }] }
+      expect(translator.parse_response(wire).stop_reason).to be_nil
     end
   end
 
@@ -325,12 +376,11 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Translator do
     # (Unknown chunk TYPES pass through by the core's consume-side G20d
     # contract; a malformed MEMBER SHAPE is wiring corruption — under the
     # old debug-log rescue it was silently dropped, now it raises.)
-    it 'parses a well-formed canonical chunk' do
-      chunk = translator.parse_chunk({ 'type' => 'text_delta', 'delta' => 'hi', 'request_id' => 'r1' })
-
-      expect(chunk).to be_a(canonical::Chunk)
-      expect(chunk.type).to eq(:text_delta)
-      expect(chunk.delta).to eq('hi')
+    it 'rejects canonical echo data instead of treating it as provider wire' do
+      expect { translator.parse_chunk({ 'type' => 'text_delta', 'delta' => 'hi', 'request_id' => 'r1' }) }
+        .to raise_error(ArgumentError, /provider-wire chunk/)
+      expect { translator.parse_response({ 'text' => 'hi', 'stop_reason' => 'end_turn' }) }
+        .to raise_error(ArgumentError, /no choices/)
     end
 
     it 'raises on a malformed canonical chunk instead of dropping it' do

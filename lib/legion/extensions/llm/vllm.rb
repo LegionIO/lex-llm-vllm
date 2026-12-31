@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/llm'
+require 'legion/extensions/llm/utils'
 require 'legion/extensions/llm/vllm/translator'
 require 'legion/extensions/llm/vllm/provider'
 require 'legion/extensions/llm/vllm/helpers/callable'
@@ -23,7 +24,9 @@ module Legion
         extend Legion::Extensions::Llm::AutoRegistration
 
         PROVIDER_FAMILY = :vllm
-        DEFAULT_INSTANCE_TIER = { tier: :direct, capabilities: {}, provider_capabilities: { streaming: true } }.freeze
+        DEFAULT_INSTANCE_TIER = {
+          tier: :direct, capabilities: {}.freeze, provider_capabilities: { streaming: true }.freeze
+        }.freeze
 
         def self.default_settings
           ::Legion::Extensions::Llm.provider_settings(
@@ -48,7 +51,7 @@ module Legion
         end
 
         def self.provider_class
-          Provider
+          Legion::Extensions::Llm::Vllm::Provider
         end
 
         def self.discover_instances
@@ -66,7 +69,7 @@ module Legion
 
               next if normalized[:vllm_api_base].to_s.strip.empty?
 
-              instances[name.to_sym] = DEFAULT_INSTANCE_TIER.merge(normalized)
+              instances[name.to_sym] = Legion::Extensions::Llm::Utils.deep_dup(DEFAULT_INSTANCE_TIER).merge(normalized)
             end
           end
           log.debug { "discovered #{instances.size} vLLM instance(s): #{instances.keys.join(', ')}" }
@@ -75,6 +78,9 @@ module Legion
 
         def self.normalize_instance_config(config)
           normalized = config.to_h.transform_keys(&:to_sym)
+          # Capture model settings before catalog I/O so the binding and any in-flight leases see the same values.
+          models = normalized[:models]
+          normalized[:models] = Legion::Extensions::Llm::Utils.deep_dup(models) if models.is_a?(Hash)
           resolve_api_base_aliases(normalized)
           resolve_credentials(normalized)
           normalized[:tier] ||= infer_tier_from_endpoint(normalized[:vllm_api_base])
@@ -111,7 +117,7 @@ module Legion
           :direct
         end
 
-        Legion::Extensions::Llm::Configuration.register_provider_options(Provider.configuration_options)
+        Legion::Extensions::Llm::Configuration.register_provider_options(Legion::Extensions::Llm::Vllm::Provider.configuration_options)
       end
     end
   end

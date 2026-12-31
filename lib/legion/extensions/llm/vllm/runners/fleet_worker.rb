@@ -2,6 +2,7 @@
 
 require 'legion/extensions/llm/fleet/provider_responder'
 require 'legion/extensions/llm/vllm'
+require 'legion/extensions/llm/vllm/helpers/fleet_worker'
 require 'legion/logging'
 
 module Legion
@@ -32,28 +33,20 @@ module Legion
               properties = message[:properties]
               payload = message.key?(:value) ? message[:value] : message.except(:delivery, :properties)
 
-              log.debug do
-                "handling vLLM fleet request request_id=#{payload_field(payload, :request_id).inspect} " \
-                  "provider_instance=#{payload_field(payload, :provider_instance).inspect} " \
-                  "operation=#{payload_field(payload, :operation).inspect}"
+              request_id = Legion::Extensions::Llm::Vllm::Helpers::FleetWorker.payload_field(payload, :request_id)
+              instance = Legion::Extensions::Llm::Vllm::Helpers::FleetWorker.payload_field(payload, :provider_instance)
+              operation = Legion::Extensions::Llm::Vllm::Helpers::FleetWorker.payload_field(payload, :operation)
+              log.info do
+                "handling vLLM fleet request request_id=#{request_id.inspect} " \
+                  "provider_instance=#{instance.inspect} operation=#{operation.inspect}"
               end
               Legion::Extensions::Llm::Fleet::ProviderResponder.call(
                 payload: payload,
-                provider_family: Vllm::PROVIDER_FAMILY,
+                provider_family: Legion::Extensions::Llm::Vllm::PROVIDER_FAMILY,
                 registry: Legion::Extensions::Llm::Inventory::Registry,
                 delivery: delivery,
                 properties: properties
               )
-            end
-
-            def payload_field(payload, key)
-              return unless payload.respond_to?(:[])
-
-              payload[key] || payload[key.to_s]
-            rescue StandardError => e
-              handle_exception(e, level: :warn, handled: true, operation: 'vllm.fleet_worker.payload_field',
-                                  field: key)
-              nil
             end
           end
         end

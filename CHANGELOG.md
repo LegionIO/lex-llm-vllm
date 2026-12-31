@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.4.18] - 2026-12-31
+
+### Fixed
+- Keep discovery pipeline hooks and fleet payload observation on their helper owners without advertising implementation methods as jobs.
+- Preserve native positional contracts while accepting extra keyword context, and remove repo-owned private utility declarations.
+- Classify model-loading signals at the production Callable boundary, preserve programming errors, and parse JSON String chunks without losing nested wire keys.
+- Keep embedding-only capability facts consistent with the catalog type and the already unsupported chat operations.
+- Add native lifecycle diagnostics, honor String-keyed tool opt-outs, qualify framework references and restore duplicate-branch linting.
+
+## [0.4.17] - 2026-12-31
+
+### Fixed
+- Wrap raw public schema inputs through the shared OpenAI-compatible format helper before vLLM rendering, preserving named envelopes, nested documents and Canonical parameters on synchronous and streaming calls.
+- Keep the fleet logging helper private so runner and tool discovery expose only fleet request handling.
+
+## [0.4.16] - 2026-12-31
+
+### Fixed
+- Reject the withdrawn `submit_once` execution option before it can enter model parameters; ordinary calls keep the shared connection's configured retries.
+- Preserve request-bound tool parsing and report malformed JSON candidates without logging their content.
+- Use native callable logging and preserve programming errors during model-detail lookup.
+- Align provider documentation and dependency verification with the released shared library.
+
+## [0.4.14] - 2026-12-24
+
+### Fixed
+- Keep the physical binding hook available to discovery without registering it as a runner operation, API route or MCP tool. The four existing discovery operations and model refresh behavior are unchanged.
+
+## [0.4.13] - 2026-12-24
+
+### Fixed
+- Capture verified thinking dialect settings at callable claim. Apply later changes through the existing native remove-and-reclaim lifecycle; active leases retain their admitted settings. No automatic hot replacement is promised.
+
+## [0.4.12] - 2026-12-24
+
+### Fixed
+- Send the canonical thinking budget as vLLM's sampling parameter for verified instance and model pairs. Other backends keep the existing template hint. Omitted and disabled thinking and the total output limit are unchanged.
+
+## [0.4.11] - 2026-12-24
+
+### Fixed
+- Keep JSON response data intact in synchronous replies. Recover calls from ordinary text only for tools the request offered and allowed. Preserve explicit tool calls, their arguments and client handoffs.
+
+## [0.4.10] - 2026-12-22
+
+### Fixed
+- Publish structured output support for vLLM chat models through discovery. Preserve operator opt-outs and explicit catalog exclusions, and leave generic endpoints unverified.
+- Preserve the three-keyword capability builder for callers and overrides. Leave missing evidence to the shared router, including when nested inference settings disable use or are malformed.
+- Supply the required vLLM schema name `response` for unnamed JSON Schema envelopes while preserving caller-provided names and schema documents.
+
 ## [0.4.9] - 2026-10-31
 
 ### Fixed

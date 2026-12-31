@@ -12,10 +12,10 @@ Metrics/BlockLength:
   Exclude:
     - "*.gemspec"
     - spec/**/*
-# Aligned with the sibling lex-llm-* providers (vertex/ollama/bedrock): the
-# rubocop defaults for AbcSize/CyclomaticComplexity/PerceivedComplexity (7/8/17)
-# are too strict for provider dispatch + error-classification code, so they are
-# disabled fleet-wide. Length is still bounded (Max 350).
+# Canonical provider hooks retain their typed keyword controls and one native
+# wire/error-taxonomy boundary. Avoid changing those contracts into opaque
+# option hashes or fragmenting them just to satisfy aggregate method scores.
+# Class/module size stays bounded, and correctness cops remain enabled.
 Metrics/ClassLength:
   Max: 350
 Metrics/ModuleLength:
@@ -29,8 +29,6 @@ Metrics/AbcSize:
 Metrics/CyclomaticComplexity:
   Enabled: false
 Metrics/PerceivedComplexity:
-  Enabled: false
-Lint/DuplicateBranch:
   Enabled: false
 RSpec/ExampleLength:
   Enabled: false
