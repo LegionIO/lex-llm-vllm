@@ -103,11 +103,23 @@ module Legion
           def canonical_params_with_schema(params, schema)
             return params unless schema
 
+            format = schema_response_format(schema)
             if params.is_a?(Legion::Extensions::Llm::Canonical::Params)
-              params.with(response_format: schema)
+              params.with(response_format: format)
             else
-              Legion::Extensions::Llm::Canonical::Params.from_hash((params || {}).to_h.merge(response_format: schema))
+              Legion::Extensions::Llm::Canonical::Params.from_hash((params || {}).to_h.merge(response_format: format))
             end
+          end
+
+          def schema_response_format(schema)
+            return schema if schema.is_a?(String)
+
+            if schema.is_a?(Hash)
+              type = schema[:type] || schema['type']
+              return schema if %w[text json_object json_schema].include?(type.to_s)
+            end
+
+            openai_response_format(schema)
           end
 
           def format_tool_choice_from_prefs(tool_prefs)

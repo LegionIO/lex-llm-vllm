@@ -262,7 +262,8 @@ module Legion
 
           def extract_json_schema(val_hash)
             definition = val_hash[:schema] || val_hash[:json_schema]
-            return definition unless definition.is_a?(Hash) && (definition.key?(:schema) || definition.key?('schema'))
+            return definition unless definition.is_a?(Hash)
+            return { name: 'response', schema: definition } unless definition.key?(:schema) || definition.key?('schema')
             return definition if definition.key?(:name) || definition.key?('name')
 
             # vLLM requires an envelope name even when the caller supplied only a document.

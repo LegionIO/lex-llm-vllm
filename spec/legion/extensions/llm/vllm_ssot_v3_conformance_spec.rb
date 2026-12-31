@@ -1296,6 +1296,58 @@ RSpec.describe Legion::Extensions::Llm::Vllm do
       expect(outcome.reason.length).to be <= 1024
     end
 
+    it 'normalizes public schema inputs without changing nested documents or canonical params on either callable path' do
+      messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'Choose a color.')]
+      document = {
+        type: 'object', properties: { name: { type: 'string' }, schema: { type: 'string' } },
+        required: %w[name schema], additionalProperties: false
+      }.freeze
+      named = { name: 'choice', strict: false, schema: document }.freeze
+      formats = [
+        [document, { type: 'json_schema', json_schema: { name: 'response', schema: document } }],
+        [named, { type: 'json_schema', json_schema: named }],
+        [{ type: 'json_schema', json_schema: { schema: document } }.freeze,
+         { type: 'json_schema', json_schema: { name: 'response', schema: document } }],
+        [{ type: 'json_schema', json_schema: named }.freeze, { type: 'json_schema', json_schema: named }],
+        [{ 'name' => 'choice', 'strict' => true, 'schema' => document }.freeze,
+         { type: 'json_schema', json_schema: { 'name' => 'choice', 'strict' => true, 'schema' => document } }],
+        [{ 'type' => 'json_schema', 'json_schema' => { 'schema' => document }.freeze }.freeze,
+         { type: 'json_schema', json_schema: { 'schema' => document, name: 'response' } }],
+        [{ type: 'json_object' }.freeze, { type: 'json_object' }],
+        [{ type: 'text' }.freeze, { type: 'text' }],
+        %w[json_object json_object]
+      ]
+      params = Legion::Extensions::Llm::Canonical::Params.build(temperature: 0.25, max_tokens: 64, response_format: { type: 'json_object' })
+      original_params = params.to_h
+      captured = []
+      allow_any_instance_of(Legion::Extensions::Llm::Connection)
+        .to receive(:post) do |_connection, path, payload, &block|
+          captured << [path, payload]
+          request = Struct.new(:options, :headers).new(Faraday::RequestOptions.new, {})
+          block&.call(request)
+          stream_sse_lines.each { |line| request.options.on_data.call(line, 0, nil) } if request.options.on_data
+          canned_completion_response(payload)
+        end
+
+      formats.each do |schema, expected|
+        [callable, Legion::Extensions::Llm::Vllm::Provider.new(ssot_harness.instance_configs[0])].each do |receiver|
+          sync = receiver.chat(messages, model: 'selected', params: params, schema: schema)
+          chunks = []
+          streamed = receiver.stream_chat(messages, model: 'selected', params: params, schema: schema) { |chunk| chunks << chunk }
+          expect(sync).to be_a(Legion::Extensions::Llm::Canonical::Response)
+          expect(streamed).to be_a(Legion::Extensions::Llm::Canonical::Response)
+          expect(chunks.last.type).to eq(:done)
+          expect(captured.last(2).map(&:first)).to eq(['/v1/chat/completions', '/v1/chat/completions'])
+          expect(captured.last(2).map { |_, payload| payload.slice(:model, :temperature, :max_tokens, :response_format) })
+            .to eq(Array.new(2) { { model: 'selected', temperature: 0.25, max_tokens: 64, response_format: expected } })
+          expect(captured.last(2).map { |_, payload| payload[:stream] }).to eq([false, true])
+        end
+      end
+      expect(params.to_h).to eq(original_params)
+      expect(document).not_to have_key(:name)
+      expect(named).to eq(name: 'choice', strict: false, schema: document)
+    end
+
     it 'renders JSON modes and names only unnamed schema envelopes on both callable paths' do
       messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'Choose a color.')]
       schema = { type: 'object', properties: { color: { type: 'string' } }, required: ['color'], additionalProperties: false }

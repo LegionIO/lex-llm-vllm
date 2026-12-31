@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.17] - 2026-12-31
+
+### Fixed
+- Wrap raw public schema inputs through the shared OpenAI-compatible format helper before vLLM rendering, preserving named envelopes, nested documents and Canonical parameters on synchronous and streaming calls.
+- Keep the fleet logging helper private so runner and tool discovery expose only fleet request handling.
+
 ## [0.4.16] - 2026-12-31
 
 ### Fixed

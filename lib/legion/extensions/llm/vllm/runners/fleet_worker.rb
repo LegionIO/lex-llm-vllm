@@ -46,6 +46,8 @@ module Legion
               )
             end
 
+            private
+
             def payload_field(payload, key)
               return unless payload.respond_to?(:[])
 
