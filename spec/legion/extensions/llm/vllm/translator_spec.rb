@@ -3,11 +3,12 @@
 require 'spec_helper'
 require 'open3'
 require 'rbconfig'
+require_relative '../../../../../../support/vllm_wire_fixtures'
 
 RSpec.describe Legion::Extensions::Llm::Vllm::Translator do
   subject(:translator) { described_class.new }
 
-  it_behaves_like 'a canonical provider translator', described_class
+  it_behaves_like 'a canonical provider translator', described_class, wire_fixtures: VllmWireFixtures.cases
 
   describe '#capabilities' do
     it 'declares provider as vllm' do
@@ -364,9 +365,9 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Translator do
       expect(translator.parse_response(wire).stop_reason).to eq(:error)
     end
 
-    it 'raises on an unmapped finish_reason' do
-      wire = { 'choices' => [{ 'message' => { 'content' => '' }, 'finish_reason' => 'safety_stop' }] }
-      expect { translator.parse_response(wire) }.to raise_error(ArgumentError, /unmapped finish_reason/)
+    it 'preserves the shared unknown stop state without inventing a successful stop reason' do
+      wire = { 'choices' => [{ 'message' => { 'content' => '' }, 'finish_reason' => 'new-provider-state' }] }
+      expect(translator.parse_response(wire).stop_reason).to be_nil
     end
   end
 
@@ -375,12 +376,11 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Translator do
     # (Unknown chunk TYPES pass through by the core's consume-side G20d
     # contract; a malformed MEMBER SHAPE is wiring corruption — under the
     # old debug-log rescue it was silently dropped, now it raises.)
-    it 'parses a well-formed canonical chunk' do
-      chunk = translator.parse_chunk({ 'type' => 'text_delta', 'delta' => 'hi', 'request_id' => 'r1' })
-
-      expect(chunk).to be_a(Legion::Extensions::Llm::Canonical::Chunk)
-      expect(chunk.type).to eq(:text_delta)
-      expect(chunk.delta).to eq('hi')
+    it 'rejects canonical echo data instead of treating it as provider wire' do
+      expect { translator.parse_chunk({ 'type' => 'text_delta', 'delta' => 'hi', 'request_id' => 'r1' }) }
+        .to raise_error(ArgumentError, /provider-wire chunk/)
+      expect { translator.parse_response({ 'text' => 'hi', 'stop_reason' => 'end_turn' }) }
+        .to raise_error(ArgumentError, /no choices/)
     end
 
     it 'raises on a malformed canonical chunk instead of dropping it' do

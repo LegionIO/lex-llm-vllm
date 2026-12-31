@@ -118,27 +118,10 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
         expect(evidence.source).to eq(:provider_implementation)
       end
 
-      it 'is :unknown with instance-override source when the instance disables tools' do
-        evidence = cap(build({ tier: :direct, enable_tools: false }), :tools)
-        expect(evidence.status).to eq(:unknown)
-        expect(evidence.source).to eq(:instance_override)
-      end
-
-      it 'is :unknown with model-override source when the model entry disables tools' do
-        cfg = { tier: :direct, models: { 'gemma-4-31b-it': { enable_tools: false } } }
+      it 'keeps implementation support separate from operator tool controls' do
+        cfg = { tier: :direct, enable_tools: false, models: { 'gemma-4-31b-it': { enable_tools: false } } }
         evidence = cap(build(cfg), :tools)
-        expect(evidence.status).to eq(:unknown)
-        expect(evidence.source).to eq(:model_override)
-      end
-
-      it 'lets an explicit model-level enable override an instance-level disable' do
-        cfg = {
-          tier: :direct,
-          enable_tools: false,
-          models: { 'gemma-4-31b-it': { enable_tools: true } }
-        }
-        evidence = cap(build(cfg), :tools)
-        expect(evidence.status).to eq(:supported)
+        expect(evidence).to be_supported
         expect(evidence.source).to eq(:provider_implementation)
       end
     end
@@ -192,34 +175,31 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
         end
       end
 
-      it 'honors the most specific operator opt-out without treating settings as positive evidence' do
+      it 'preserves proven support independently of the native operator eligibility cascade' do
         settings_tree[:enable_structured_output] = false
-        expect(cap(build_for({}, native), :structured_output)).to be_nil
-        expect(cap(build_for({ usage: { inference: false } }, native), :structured_output)).to be_nil
-
-        cfg = { enable_structured_output: false, capabilities: [:tools], structured_output_flag: true }
-        expect(cap(build_for(cfg, native), :structured_output)).to be_nil
-        cfg[:models] = { native[:id].to_sym => { enable_structured_output: true } }
+        cfg = { enable_structured_output: false, usage: { inference: false },
+                models: { native[:id].to_sym => { enable_structured_output: false } } }
         evidence = cap(build_for(cfg, native), :structured_output)
         expect(evidence).to be_supported
         expect(evidence.source).to eq(:provider_implementation)
-
-        cfg[:models][native[:id].to_sym][:enable_structured_output] = false
-        expect(cap(build_for(cfg, native), :structured_output)).to be_nil
-      end
-
-      it 'uses the same provider-model priority as the router' do
-        settings_tree[:models] = { native[:id] => { 'enable_structured_output' => false } }
-        cfg = { enable_structured_output: true, capabilities: { structured_output: true } }
-        expect(cap(build_for(cfg, native), :structured_output)).to be_nil
+        expect(Legion::Extensions::Llm::SettingsCascade.resolve_value(
+                 provider_conf: settings_tree, instance_cfg: cfg, model: native[:id], key: :enable_structured_output
+               )).to be(false)
       end
     end
 
-    it 'honors model and setting String keys through the native settings cascade' do
-      config = { 'models' => { 'gemma-4-31b-it' => { 'enable_tools' => false } } }
-      evidence = cap(build(config), :tools)
-      expect(evidence).to be_unknown
-      expect(evidence.source).to eq(:model_override)
+    it 'retains String-keyed controls through the actual public native settings resolver' do
+      settings_tree[:instances] = {
+        primary: { 'models' => { 'gemma-4-31b-it' => { 'enable_tools' => false } }, 'enable_structured_output' => false }
+      }
+      %i[enable_tools enable_structured_output].each do |name|
+        expect(Legion::Extensions::Llm::SettingsCascade.resolve(
+                 provider_family: :vllm, instance: :primary, model: 'gemma-4-31b-it', key: name
+               )).to be(false)
+      end
+      evidence = cap(build({ 'models' => { 'gemma-4-31b-it' => { 'enable_tools' => false } } }), :tools)
+      expect(evidence).to be_supported
+      expect(evidence.source).to eq(:provider_implementation)
     end
 
     it 'publishes the known negative completion, streaming and tool facts for embedding-only models' do
@@ -320,7 +300,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
   describe 'structured output publication' do
     let(:raw_instances) { { primary: { vllm_api_base: 'http://example.test', tier: :local } } }
 
-    it 'withdraws and restores evidence when nested inference settings change on refresh' do
+    it 'keeps proven catalog support stable while native inference controls remain distinct on refresh' do
       card = { id: 'sample', object: 'model', owned_by: 'vllm', max_model_len: 8192 }
       allow(runner).to receive(:fetch_raw_models).and_return([card])
       evidence = lambda do |usage|
@@ -331,7 +311,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
 
       expect(evidence.call({})).to be_supported
       [{ 'inference' => false }, { inference: false }, false, [], { inference: {} }].each do |usage|
-        expect(evidence.call(usage)).to be_nil
+        expect(evidence.call(usage)).to be_supported
         expect(evidence.call({ 'inference' => true })).to be_supported
       end
     end
@@ -404,6 +384,22 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
   end
 
   describe 'native thinking budget binding' do
+    let(:claims) { [] }
+    let(:budget_wires) { [] }
+
+    before do
+      allow(runner.publisher).to receive(:claim_instance).and_wrap_original do |original, **options|
+        original.call(**options).tap { |token| claims << token }
+      end
+      allow_any_instance_of(Legion::Extensions::Llm::Connection).to receive(:post) do |_connection, _path, payload, &configure|
+        budget_wires << payload
+        configure&.call(Struct.new(:headers).new({}))
+        Struct.new(:body).new({
+                                'model' => payload[:model],
+                                'choices' => [{ 'message' => { 'content' => 'configured' }, 'finish_reason' => 'stop' }]
+                              })
+      end
+    end
     let(:models) { [{ id: 'sample', max_model_len: 8192 }] }
     let(:raw_instances) { { primary: { endpoint: 'http://fixture.invalid:8000', models: { 'sample' => dialect(false) } } } }
     let(:request) do
@@ -426,21 +422,31 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
     end
 
     def verify_budget(lease, native)
-      payload = lease.callable.send(:provider).translator.render_request(request)
+      result = lease.callable.chat(request.messages, model: 'sample', thinking: request.thinking, params: request.params)
+      expect(result).to be_a(Legion::Extensions::Llm::Canonical::Response)
+      payload = budget_wires.last
       fields = [payload[:thinking_token_budget], payload.dig(:chat_template_kwargs, :thinking_budget)]
       expect(fields).to eq(native ? [1024, nil] : [nil, 1024])
     end
 
     def change_binding(enabled)
       previous = handle
+      previous_token = claims.last
       first = previous.acquire
       waiting = previous.acquire
       verify_budget(first, !enabled)
       yield
       verify_budget(first, !enabled)
       runner.refresh
-      expect(handle).not_to equal(previous)
+      expect(handle).to equal(previous)
+      verify_budget(first, !enabled)
+      runner.remove_all_instances
+      expect(registry.snapshot.instance(instance_key: key(:primary))).to be_nil
       expect(previous.state).to eq(:retiring)
+      runner.refresh
+      expect(registry.snapshot.instance(instance_key: key(:primary)).availability.state).to eq(:available)
+      expect(handle).not_to equal(previous)
+      expect(claims.last.publisher_token_id).not_to eq(previous_token.publisher_token_id)
       expect { previous.acquire }.to raise_error(Legion::Extensions::Llm::Inventory::Errors::StaleCallableError)
       current = handle.acquire
       verify_budget(current, enabled)
@@ -455,7 +461,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
       [first, waiting, current].compact.each { |lease| lease.release unless lease.released? }
     end
 
-    it 'rebinds both ways when the instance configuration is replaced at the same endpoint' do
+    it 'captures replaced configuration through native remove and reclaim without changing physical identity' do
       runner.refresh
       initial = chat.instance_key
       [true, false].each do |enabled|
@@ -467,7 +473,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
       expect(chat.instance_key.physical_id).to eq(initial.physical_id)
     end
 
-    it 'isolates leases from in-place changes in both directions' do
+    it 'keeps old leases admitted while native remove and reclaim captures in-place changes' do
       runner.refresh
       initial = chat.instance_key
       [true, false].each do |enabled|
@@ -479,7 +485,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
       expect(chat.instance_key.physical_id).to eq(initial.physical_id)
     end
 
-    it 'captures the same model settings for the binding and callable before catalog access' do
+    it 'captures model settings before catalog access and updates them only on native reclaim' do
       capabilities = raw_instances[:primary][:models]['sample'][:provider_capabilities]
       allow(runner).to receive(:fetch_raw_models) do
         capabilities[:thinking_token_budget] = true
@@ -488,6 +494,7 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
       runner.refresh
       original = handle.acquire
       verify_budget(original, false)
+      runner.remove_all_instances
       runner.refresh
       current = handle.acquire
       verify_budget(current, true)
@@ -511,18 +518,15 @@ RSpec.describe Legion::Extensions::Llm::Vllm::Runners::Discovery do
       expect(instance[:models][:sample]['provider_capabilities']).not_to be_frozen
     end
 
-    it 'preserves the inherited binding until an exact model explicitly enables the sampler' do
+    it 'keeps physical identity independent of configured thinking policy' do
       base = { vllm_api_base: 'http://helios:8001', vllm_api_key: 'sk-helios' }
-      [nil, {}, { sample: dialect(false) }, { sample: dialect('true') }].each do |entry|
+      [nil, {}, { sample: dialect(false) }, { sample: dialect('true') }, { sample: dialect(true) },
+       { alternate: dialect(true) }].each do |entry|
         expect(runner.derive_physical_id(instance_cfg: base.merge(models: entry))).to eq(helios_physical_id)
       end
-      sample = runner.derive_physical_id(instance_cfg: base.merge(models: { sample: dialect(true) }))
-      other = runner.derive_physical_id(instance_cfg: base.merge(models: { alternate: dialect(true) }))
-      expect(sample).to start_with("#{helios_physical_id}/binding:")
-      expect(sample).not_to include('sample')
-      expect(sample).not_to include('sk-helios')
-      expect(other).not_to eq(sample)
+      expect(runner.method(:derive_physical_id).owner).to eq(Legion::Extensions::Llm::Discovery::Pipeline)
     end
+
   end
 
   # ── catalog_base_url / auth_token overrides, through derive_physical_id ────

@@ -14,7 +14,6 @@ module Legion
             include Legion::Extensions::Helpers::Lex
             include Legion::Extensions::Llm::Discovery::Pipeline
             include Legion::Extensions::Llm::Vllm::Helpers::Discovery
-            include Legion::Extensions::Llm::Vllm::Helpers::InstanceBinding
           end
         end
       end

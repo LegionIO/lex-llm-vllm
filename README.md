@@ -131,8 +131,11 @@ models:
 The adapter then emits `thinking_token_budget` alongside the enabled template
 hint. This setting does not enable thinking, select a model or change
 `max_tokens`. Verify support in the actual deployed model runner and parser.
-Changing the verified model set refreshes the callable through normal discovery;
-in-flight leases retain their captured settings.
+Dialect settings are captured by the native callable claim. The discovery owner's
+existing remove-and-reclaim lifecycle applies later changes; a catalog refresh
+alone does not replace admitted execution configuration. Active leases retain
+their captured settings until release. Thinking policy does not alter physical
+endpoint identity.
 
 ## Fleet requests
 

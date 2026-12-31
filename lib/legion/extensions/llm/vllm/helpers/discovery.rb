@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require 'digest/sha2'
 require 'legion/extensions/llm/discovery/pipeline'
 require 'legion/extensions/llm/vllm/helpers/callable'
 require 'legion/extensions/llm/vllm/provider'
@@ -11,26 +10,6 @@ module Legion
   module Extensions
     module Llm
       module Vllm
-        module Helpers
-          # The host publishes methods defined directly on a runner as operations.
-          # Keep the public pipeline hook inherited so it stays out of routes and tools.
-          module InstanceBinding
-            # The shared pipeline replaces a callable only when its physical binding changes.
-            def derive_physical_id(instance_cfg:, **)
-              base = super(instance_cfg:)
-              models = Legion::Extensions::Llm::SettingsCascade.lookup(instance_cfg, :models)
-              return base unless models.is_a?(Hash)
-
-              verified = models.keys.map(&:to_s).uniq.select do |model|
-                Legion::Extensions::Llm::Vllm::Translator.sampler_budget?(instance: instance_cfg, model:)
-              end
-              return base if verified.empty?
-
-              "#{base}/binding:#{::Digest::SHA256.hexdigest(Legion::JSON.dump(verified.sort))}"
-            end
-          end
-        end
-
         module Helpers
           # vLLM catalog hooks and evidence, consumed by the native discovery runner. The generic
           # reconcile / claim / activate / probe (cadence + reactive) / replace /
@@ -136,11 +115,7 @@ module Legion
                 )
               end
               chat_status = embed_supported ? :unsupported : :supported
-              tools = if embed_supported
-                        cap.call(capability: :tools, status: :unsupported, source: :provider_implementation)
-                      else
-                        build_tools_capability(instance_cfg: instance_cfg, model_id: model_id, cap: cap)
-                      end
+              tools = cap.call(capability: :tools, status: chat_status, source: :provider_implementation)
               result = {
                 completion: cap.call(capability: :completion, status: chat_status, source: :provider_implementation),
                 streaming: cap.call(capability: :streaming, status: chat_status, source: :provider_implementation),
@@ -170,7 +145,6 @@ module Legion
               else
                 return unless model_data[:object] == 'model' && model_data[:owned_by] == 'vllm'
                 return unless model_data[:type].nil? || model_data[:type].to_s == 'chat'
-                return unless structured_output_allowed?(instance_cfg:, model_id:)
 
                 status = :supported
                 source = :provider_implementation
@@ -179,51 +153,6 @@ module Legion
               Legion::Extensions::Llm::Inventory::CapabilityEvidence.new(
                 capability: :structured_output, status:, source:, observed_at: Time.now
               )
-            end
-
-            # Leave missing evidence to the router's existing unknown-capability policy.
-            def structured_output_allowed?(instance_cfg:, model_id:, **)
-              cascade = Legion::Extensions::Llm::SettingsCascade
-              usage = cascade.lookup(instance_cfg, :usage)
-              return false unless usage.nil? || usage.is_a?(Hash)
-
-              inference = cascade.lookup(usage, :inference)
-              return false unless inference.nil? || inference == true
-
-              cascade.resolve_value(provider_conf: settings, instance_cfg:, model: model_id,
-                                    key: :enable_structured_output) != false
-            end
-
-            # Tool calling is a vLLM engine capability for every chat model, and this
-            # provider's translator implements the full tool loop — support is a
-            # provider-implementation fact. An explicit enable_tools: false is an
-            # operator opt-out, which the evidence contract can only express as
-            # unknown (override sources may never carry :supported).
-            def build_tools_capability(instance_cfg:, model_id:, cap:, **)
-              entry = explicit_config_entry(instance_cfg: instance_cfg, config_key: :enable_tools, model_id: model_id)
-              if entry && entry[:value] == false
-                return cap.call(capability: :tools, status: :unknown,
-                                source: entry[:source])
-              end
-
-              cap.call(capability: :tools, status: :supported, source: :provider_implementation)
-            end
-
-            # Explicit gate value from the per-model config, falling back to the
-            # instance-level config. Returns { value:, source: } when either level
-            # sets the key (model level wins), else nil.
-            def explicit_config_entry(instance_cfg:, config_key:, model_id:, **)
-              model_cfg = Legion::Extensions::Llm::SettingsCascade.model_scope(instance_cfg, model_id)
-              if model_cfg.key?(config_key) || model_cfg.key?(config_key.to_s)
-                return { value: Legion::Extensions::Llm::SettingsCascade.lookup(model_cfg, config_key),
-                         source: :model_override }
-              end
-              if instance_cfg.key?(config_key) || instance_cfg.key?(config_key.to_s)
-                return { value: Legion::Extensions::Llm::SettingsCascade.lookup(instance_cfg, config_key),
-                         source: :instance_override }
-              end
-
-              nil
             end
 
             def build_value_evidence(value)

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/llm/routing/provider_outcome'
+require 'legion/extensions/llm/fleet/callable_params'
 require 'legion/extensions/llm/vllm/provider'
 
 module Legion
@@ -19,12 +20,7 @@ module Legion
           class Callable
             include Legion::Logging::Helper
 
-            # Keys the base Provider exposes as named kwargs for the completion
-            # operations. Anything else the fleet passes is folded into the
-            # payload `params` hash (temperature is a Canonical::Params member,
-            # never a named kwarg — 05 O4).
-            COMPLETION_NAMED_KEYS = %i[tools schema thinking tool_prefs headers].freeze
-            EMBED_NAMED_KEYS = %i[dimensions headers].freeze
+            include Legion::Extensions::Llm::Fleet::CallableParams
 
             def initialize(instance_cfg:, **)
               @instance_cfg = instance_cfg
@@ -58,32 +54,31 @@ module Legion
               # Canonical boundary (N x N law): pipeline dispatch delivers
               # Canonical::Message objects only. Hash/legacy shapes are the
               # bypass class — reject loudly, never coerce.
-              provider.enforce_canonical_messages!(messages)
-              named, params = split_fleet_kwargs(rest, COMPLETION_NAMED_KEYS)
-              provider.chat(messages, model: model, params: canonical_params(params), **named)
+              validate_dispatch_options!(rest)
+              provider.chat(messages, model: model, **completion_kwargs(**rest))
             end
 
             def stream_chat(messages, model:, **rest, &)
               log.debug { "[vllm][callable] action=stream_chat model=#{model}" }
               record_inference
-              provider.enforce_canonical_messages!(messages)
-              named, params = split_fleet_kwargs(rest, COMPLETION_NAMED_KEYS)
-              provider.stream_chat(messages, model: model, params: canonical_params(params), **named, &)
+              validate_dispatch_options!(rest)
+              provider.stream_chat(messages, model: model, **completion_kwargs(**rest), &)
             end
 
             def embed(text:, model:, **rest)
               log.debug { "[vllm][callable] action=embed model=#{model}" }
               record_inference
-              named, params = split_fleet_kwargs(rest, EMBED_NAMED_KEYS)
-              provider.embed(text: text, model: model, params: params, **named)
+              validate_dispatch_options!(rest)
+              named, params = split_fleet_kwargs(options: rest, named_keys: %i[dimensions headers])
+              provider.embed(text: text, model: model, params: params.to_h, **named)
             end
 
             def count_tokens(messages:, model:, **rest)
               log.debug { "[vllm][callable] action=count_tokens model=#{model}" }
               record_inference
-              provider.enforce_canonical_messages!(messages)
-              _named, params = split_fleet_kwargs(rest, [])
-              provider.count_tokens(messages: messages, model: model, params: params)
+              validate_dispatch_options!(rest)
+              _named, params = split_fleet_kwargs(options: rest, named_keys: [])
+              provider.count_tokens(messages: messages, model: model, params: params.to_h)
             end
 
             # V5: the reason is the bounded exception CLASS name (the base
@@ -96,10 +91,15 @@ module Legion
               raise error if error.is_a?(ArgumentError) || error.is_a?(NameError) ||
                              error.is_a?(TypeError) || error.is_a?(NotImplementedError)
 
-              kind = classify_dispatch_error(error: error)
-              reason = error.class.name
-              reason = 'UnknownError' if reason.nil? || reason.empty?
-              Legion::Extensions::Llm::Routing::ProviderOutcome.new(kind: kind, reason: reason)
+              native = provider.normalize_dispatch_error(error: error)
+              return native unless error.is_a?(Legion::Extensions::Llm::ServiceUnavailableError) || error.is_a?(Faraday::ServerError)
+
+              status = dispatch_error_status(error: error)
+              body = dispatch_error_body(error: error)
+              return native.with(kind: :instance_unavailable) if explicit_vllm_offline?(status: status, body: body)
+              return native.with(kind: :model_not_ready) if explicit_vllm_model_not_ready?(status: status, body: body)
+
+              native
             end
 
             def record_inference
@@ -110,82 +110,10 @@ module Legion
               @provider ||= Legion::Extensions::Llm::Vllm::Provider.new(@instance_cfg)
             end
 
-            # The 0.8.0 completion funnel receives canonical values only
-            # (08 F3): the folded wire params become a Canonical::Params at
-            # the dispatch boundary — temperature is a params member (05 O4),
-            # never a kwarg.
-            def canonical_params(params)
-              Legion::Extensions::Llm::Canonical::Params.from_hash(params)
-            end
-
-            # Split the fleet's **rest into the base Provider's named kwargs and a
-            # payload params hash (any passed :params merged with unknown keys).
-            def split_fleet_kwargs(rest, named_keys)
-              raise ArgumentError, 'unsupported execution option: submit_once' if rest.key?(:submit_once)
-
-              named = rest.slice(*named_keys)
-              extra = rest.reject { |key, _| named.key?(key) }
-              params = (extra.delete(:params) || {}).to_h.merge(extra)
-              [named, params]
-            end
-
-            # D17: in production the base Connection's ErrorMiddleware raises
-            # Legion::Extensions::Llm::*Error (NOT raw Faraday classes), so this
-            # maps the full Llm error set (mirroring base Provider#
-            # normalize_dispatch_error) and layers the vLLM offline-body detection
-            # on top. Raw Faraday classes are also handled for the direct-HTTP
-            # paths that bypass the middleware.
-            def classify_dispatch_error(error:, **)
-              case error
-              when Legion::Extensions::Llm::OverloadedError then :overloaded
-              when Legion::Extensions::Llm::RateLimitError then :rate_limited
-              when Legion::Extensions::Llm::UnauthorizedError then :authentication
-              when Legion::Extensions::Llm::PaymentRequiredError then :billing
-              when Legion::Extensions::Llm::ForbiddenError then :authorization
-              when Legion::Extensions::Llm::ContextLengthExceededError then :context_rejected
-              when Legion::Extensions::Llm::BadRequestError then :invalid_request
-              when Legion::Extensions::Llm::ModelNotFoundError then :model_missing
-              when Legion::Extensions::Llm::ModelNotAllowedError then :policy
-              when Legion::Extensions::Llm::ServiceUnavailableError
-                classify_service_unavailable(error: error)
-              when Faraday::TimeoutError, Timeout::Error then :timeout
-              when Faraday::ConnectionFailed, Errno::ECONNREFUSED, Errno::ECONNRESET, SocketError
-                :connection_failure
-              when Faraday::ClientError then classify_client_error(error:)
-              when Faraday::ServerError then classify_server_error(error:)
-              else :provider_error
-              end
-            end
-
-            def classify_service_unavailable(error:, **)
-              status = dispatch_error_status(error: error)
-              body = dispatch_error_body(error: error)
-              return :instance_unavailable if explicit_vllm_offline?(status: status, body: body)
-              return :model_not_ready if explicit_vllm_model_not_ready?(status: status, body: body)
-
-              :provider_error
-            end
-
-            def classify_client_error(error:, **)
-              case dispatch_error_status(error:)
-              when 401 then :authentication
-              when 403 then :authorization
-              when 404 then :model_missing
-              when 429 then :rate_limited
-              else          :invalid_request
-              end
-            end
-
-            def classify_server_error(error:, **)
-              status = dispatch_error_status(error:)
-              body = dispatch_error_body(error: error)
-              return :instance_unavailable if explicit_vllm_offline?(status: status, body: body)
-              return :model_not_ready if explicit_vllm_model_not_ready?(status: status, body: body)
-
-              case status
-              when 503, 529 then :overloaded
-              else               :provider_error
-              end
+            # The withdrawn execution option cannot be silently folded into
+            # model metadata by the shared request-parameter boundary.
+            def validate_dispatch_options!(options)
+              raise ArgumentError, 'unsupported execution option: submit_once' if options.key?(:submit_once)
             end
 
             # Read the HTTP status off a dispatch error whether its response is a
